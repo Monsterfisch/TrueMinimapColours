@@ -82,8 +82,13 @@ local KINDS = {
   { key = "marsh", offset = 0xF4, variants = 4 },
   { key = "stony_earth", offset = 0x124, variants = 8 },
   { key = "earth", offset = 0x104, variants = 8 },
+  -- not in the table: earth and stony earth above height 16, which the normal game paints in the
+  -- sand colours - the colour old previews get for their sand colours
+  { key = "raised_ground", like = 7 },
 }
 local KIND_SAND = 7
+local KIND_RAISED = #KINDS
+local KIND_EARTH = 15
 
 -- the ground .gm1 files (OpenSHC GmID): tile_land8, tile_sea8, tile_cliffs, tile_land3,
 -- tile_land_macros, tile_rocks8, tile_land_and_stones, tile_sea_new_01
@@ -117,6 +122,8 @@ local previewMap = nil      -- [stored old colour] = new 555, nil = rebuild
 local meanHeight = 0        -- the average ground height over all maps scanned (for previews)
 local heightTiles = 0
 local HEIGHT_WEIGHT_CAP = 400000
+local meanRaised = 0        -- the same for raised ground only
+local raisedTiles = 0
 local patched = {}
 
 local function u32(address)
@@ -212,12 +219,14 @@ end
 -- colours: [kind] = { r, g, b } or nil (= the game's own colours)
 local function applyTable(colours)
   for kind, info in ipairs(KINDS) do
-    local c = colours[kind]
-    local words = c and variantWords(kind, c[1], c[2], c[3]) or vanilla[kind]
-    for i, w in ipairs(words) do
-      local at = A.table + info.offset + (i - 1) * 4
-      core.writeSmallInteger(at, w[1])
-      core.writeSmallInteger(at + 2, w[2])
+    if info.offset then
+      local c = colours[kind]
+      local words = c and variantWords(kind, c[1], c[2], c[3]) or vanilla[kind]
+      for i, w in ipairs(words) do
+        local at = A.table + info.offset + (i - 1) * 4
+        core.writeSmallInteger(at, w[1])
+        core.writeSmallInteger(at + 2, w[2])
+      end
     end
   end
 end
@@ -358,6 +367,9 @@ local function loadUsage()
   if type(data.meanHeight) == "number" and type(data.heightTiles) == "number" then
     meanHeight, heightTiles = data.meanHeight, data.heightTiles
   end
+  if type(data.meanRaised) == "number" and type(data.raisedTiles) == "number" then
+    meanRaised, raisedTiles = data.meanRaised, data.raisedTiles
+  end
   for _, info in ipairs(KINDS) do
     local u = data.usage[info.key]
     if dropSand and info.key == "sand" then u = nil end
@@ -375,7 +387,9 @@ local function saveUsage()
   local lines = { "-- " .. NAME .. ": which ground pictures each kind of ground used, over all maps",
     "-- (key = gm * 65536 + picture). Delete this file to forget them.", "return {",
     "  version = " .. SAVE_VERSION .. ",", "  highOwn = " .. tostring(S.highOwn) .. ",", "  meanHeight = " .. string.format("%.2f", meanHeight) .. ",",
-    "  heightTiles = " .. math.floor(heightTiles) .. ",", "  usage = {" }
+    "  heightTiles = " .. math.floor(heightTiles) .. ",",
+    "  meanRaised = " .. string.format("%.2f", meanRaised) .. ",",
+    "  raisedTiles = " .. math.floor(raisedTiles) .. ",", "  usage = {" }
   for _, info in ipairs(KINDS) do
     local u = usage[info.key]
     if u and next(u) then
@@ -436,6 +450,7 @@ local function scanMap()
   local ranges = groundRanges()
   local sums, tilesOf, used = {}, {}, {}
   local heightSum, heightCount = 0, 0
+  local raisedSum, raisedCount = 0, 0
   for kind = 1, #KINDS do sums[kind], tilesOf[kind], used[kind] = { 0, 0, 0 }, 0, {} end
 
   local rangeCount = #ranges
@@ -476,8 +491,17 @@ local function scanMap()
               s[1], s[2], s[3] = s[1] + c[2], s[2] + c[3], s[3] + c[4]
               tilesOf[kind] = tilesOf[kind] + 1
               local h = hh[k + 1] & 0xFF
-              heightSum = heightSum + (h < HEIGHT_TOP and h or HEIGHT_TOP)
+              local ch = h < HEIGHT_TOP and h or HEIGHT_TOP
+              heightSum = heightSum + ch
               heightCount = heightCount + 1
+              if h > 16 and kind >= 14 then
+                local r = sums[KIND_RAISED]
+                r[1], r[2], r[3] = r[1] + c[2], r[2] + c[3], r[3] + c[4]
+                tilesOf[KIND_RAISED] = tilesOf[KIND_RAISED] + 1
+                local ru = used[KIND_RAISED]
+                ru[key] = (ru[key] or 0) + 1
+                raisedSum, raisedCount = raisedSum + ch, raisedCount + 1
+              end
               local u = used[kind]
               u[key] = (u[key] or 0) + 1
             end
@@ -513,6 +537,11 @@ local function scanMap()
     meanHeight = (meanHeight * w + heightSum) / (w + heightCount)
     heightTiles = w + heightCount
   end
+  if raisedCount > 0 then
+    local w = math.min(raisedTiles, HEIGHT_WEIGHT_CAP)
+    meanRaised = (meanRaised * w + raisedSum) / (w + raisedCount)
+    raisedTiles = w + raisedCount
+  end
   learned, previewMap = nil, nil
   saveUsage()
 
@@ -547,17 +576,32 @@ local function buildPreviewMap()
   -- the live minimap's brightness, with the height boost of the average ground height (a saved
   -- preview has no heights)
   local light = S.brightness + math.floor(meanHeight * S.heightBoost / HEIGHT_TOP + 0.5)
-  for kind in ipairs(KINDS) do
-    local c = global[kind]
-    if c then
-      local words = variantWords(kind, c[1], c[2], c[3])
-      for i, v in ipairs(vanilla[kind]) do
-        for _, factor in ipairs(scales) do
-          local new = scale555(words[i][1], factor * light // 100)
-          local k555, k565 = stored555(scale555(v[1], factor)), stored565(scale565(v[2], factor))
-          if map[k555] == nil then map[k555] = new end
-          if map[k565] == nil then map[k565] = new end
-        end
+  local lightRaised = S.brightness + math.floor(meanRaised * S.heightBoost / HEIGHT_TOP + 0.5)
+  -- what each kind's old colours turn into
+  local plan = {}
+  for kind, info in ipairs(KINDS) do
+    if info.offset then
+      local c, l = global[kind], light
+      -- in a preview saved by the normal game the sand colours are mostly raised ground
+      if kind == KIND_SAND and S.highOwn then
+        local raised = global[KIND_RAISED] or global[KIND_EARTH]
+        if raised then c, l = raised, (raisedTiles > 0 and lightRaised or light) end
+      end
+      if c then plan[#plan + 1] = { kind = kind, words = variantWords(kind, c[1], c[2], c[3]), light = l } end
+    end
+  end
+  -- Saved colours lose their low bits, so several light levels of different speckles can end
+  -- up as the same stored colour: the light levels closest to 100 % (the most common) go first.
+  local factors = {}
+  for _, f in ipairs(scales) do factors[#factors + 1] = f end
+  table.sort(factors, function(x, y) return math.abs(x - 100) < math.abs(y - 100) end)
+  for _, factor in ipairs(factors) do
+    for _, p in ipairs(plan) do
+      for i, v in ipairs(vanilla[p.kind]) do
+        local new = scale555(p.words[i][1], factor * p.light // 100)
+        local k555, k565 = stored555(scale555(v[1], factor)), stored565(scale565(v[2], factor))
+        if map[k555] == nil then map[k555] = new end
+        if map[k565] == nil then map[k565] = new end
       end
     end
   end
@@ -700,12 +744,17 @@ function M:enable(config)
 
   for i = 0, 7 do scales[i + 1] = core.readInteger(A.table + i * 4) end
   for kind, info in ipairs(KINDS) do
-    local list = {}
-    for v = 1, info.variants do
-      local at = A.table + info.offset + (v - 1) * 4
-      list[v] = { core.readSmallInteger(at) & 0xFFFF, core.readSmallInteger(at + 2) & 0xFFFF }
+    if info.offset then
+      local list = {}
+      for v = 1, info.variants do
+        local at = A.table + info.offset + (v - 1) * 4
+        list[v] = { core.readSmallInteger(at) & 0xFFFF, core.readSmallInteger(at + 2) & 0xFFFF }
+      end
+      vanilla[kind] = list
     end
-    vanilla[kind] = list
+  end
+  for kind, info in ipairs(KINDS) do
+    if info.like then vanilla[kind] = vanilla[info.like] end
   end
 
   loadUsage()

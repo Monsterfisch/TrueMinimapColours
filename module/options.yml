@@ -43,6 +43,17 @@ options:
       min: 0
       max: 100
       step: 10
+  - url: true-minimap-colours.hill_shading
+    name: true-minimap-colours-hill-shading
+    text: '{{hill_shading}}'
+    tooltip: '{{hill_shading_tooltip}}'
+    display: Number
+    contents:
+      type: integer
+      value: 100
+      min: 0
+      max: 300
+      step: 10
   - url: true-minimap-colours.high_ground_own
     name: true-minimap-colours-high-ground-own
     text: '{{high_ground_own}}'

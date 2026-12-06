@@ -105,6 +105,7 @@ local CHUNK = 4020          -- tiles read at once (80400 / 20)
 local MIN_TILES = 25        -- fewer tiles of a kind on a map: use the learned colour
 local USAGE_LIMIT = 4000000 -- counts are halved above this, so new maps still matter
 local HEIGHT_TOP = 200      -- the height at which the full height brightness is reached
+local SHADE_MAX = 45        -- hill shading: at most this many percent lighter or darker
 local SAVE_VERSION = 2
 
 local A = {}                -- addresses
@@ -116,6 +117,7 @@ local S = {                 -- settings
   highOwn = true,           -- raised ground keeps its own kind (the game makes it all sand)
   heightBoost = 40,         -- percent brighter at HEIGHT_TOP
   brightness = 110,         -- percent, all ground
+  hill = 100,               -- hill shading strength, percent
 }
 
 local vanilla = {}          -- [kind] = { [variant] = { w555, w565 } }
@@ -403,7 +405,7 @@ local function loadUsage()
         local sp = set.s
         if sp == true then sp = 100 elseif sp == false or sp == nil then sp = 0 end
         sets[id] = { b = tonumber(set.b) or 100, h = tonumber(set.h) or 0, s = tonumber(sp) or 100,
-          d = tonumber(set.d) or 100,
+          d = tonumber(set.d) or 100, k = tonumber(set.k) or 0,
           c = set.c, u = type(set.u) == "table" and set.u or nil, t = tonumber(set.t) or 0 }
         ids[#ids + 1] = id
       end
@@ -461,8 +463,9 @@ local function saveUsage()
         us[#us + 1] = string.format("[%d]={%s}", kind, table.concat(parts, ","))
       end
     end
-    lines[#lines + 1] = string.format("    [%d] = { t = %d, b = %d, h = %d, s = %d, d = %d, c = { %s }, u = %s },",
-      id, age, set.b, set.h, set.s, set.d, table.concat(cs, ", "),
+    lines[#lines + 1] = string.format(
+      "    [%d] = { t = %d, b = %d, h = %d, s = %d, d = %d, k = %d, c = { %s }, u = %s },",
+      id, age, set.b, set.h, set.s, set.d, set.k, table.concat(cs, ", "),
       set.u and ("{ " .. table.concat(us, ", ") .. " }") or "nil")
   end
   lines[#lines + 1] = "  },"
@@ -511,7 +514,7 @@ end
 -- The colours just put in the table get a set number (the same as last time if nothing changed),
 -- which the save hook writes into every preview saved from now on.
 local function registerSet(colours, used, tilesOf)
-  local parts = { S.brightness, S.heightBoost, S.speckles, S.slopeDark }
+  local parts = { S.brightness, S.heightBoost, S.speckles, S.slopeDark, S.hill }
   for kind = 1, #KINDS do
     local c = colours[kind]
     parts[#parts + 1] = c and string.format("%d,%d,%d", clamp(c[1]), clamp(c[2]), clamp(c[3])) or "-"
@@ -540,7 +543,8 @@ local function registerSet(colours, used, tilesOf)
   if sets[id] then
     for i, old in ipairs(setOrder) do if old == id then table.remove(setOrder, i); break end end
   end
-  sets[id] = { b = S.brightness, h = S.heightBoost, s = S.speckles, d = S.slopeDark, c = copy, u = u }
+  sets[id] = { b = S.brightness, h = S.heightBoost, s = S.speckles, d = S.slopeDark, k = S.hill,
+    c = copy, u = u }
   setOrder[#setOrder + 1] = id
   while #setOrder > SET_KEEP do
     sets[table.remove(setOrder, 1)] = nil
@@ -781,26 +785,26 @@ local function setMap(id)
       end
     end
   end
-  -- light levels x height steps, the most common (100 %, low ground) first
+  -- every light the set could give a tile: light factor x T / 100, T = brightness + height boost
+  -- + hill shading; drawn now with the same factor and boost/shading, today's brightness.
+  -- The most common (factor 100 %, T near the brightness) go first.
   local steps = {}
-  local seen = {}
+  local low = set.b - (set.k > 0 and SHADE_MAX or 0)
+  local high = set.b + set.h + (set.k > 0 and SHADE_MAX or 0)
+  if low < 10 then low = 10 end
   for _, factor in ipairs(scales) do
-    for h = 0, HEIGHT_TOP do
-      local bh = set.h > 0 and (h * set.h) // HEIGHT_TOP or 0
-      local key = factor * 1000 + bh
-      if not seen[key] then
-        seen[key] = true
-        local nowBoost = set.h > 0 and (bh * S.heightBoost) // set.h or (h * S.heightBoost) // HEIGHT_TOP
-        steps[#steps + 1] = { factor = factor, bh = bh,
-          from = adjFactor(factor, set.d) * (set.b + bh) // 100,
-          to = adjFactor(factor, S.slopeDark) * (S.brightness + nowBoost) // 100 }
-      end
+    for t = low, high do
+      local now = t - set.b + S.brightness
+      if now < 10 then now = 10 end
+      steps[#steps + 1] = { factor = factor, t = t,
+        from = adjFactor(factor, set.d) * t // 100,
+        to = adjFactor(factor, S.slopeDark) * now // 100 }
     end
   end
   table.sort(steps, function(x, y)
     local dx, dy = math.abs(x.factor - 100), math.abs(y.factor - 100)
     if dx ~= dy then return dx < dy end
-    return x.bh < y.bh
+    return math.abs(x.t - set.b) < math.abs(y.t - set.b)
   end)
   local map = {}
   for _, st in ipairs(steps) do
@@ -863,13 +867,17 @@ tmc_orig:
 ]]
 
 -- Replaces "cmp ecx,2 / mov [esp+0x78],eax / je skip / cmp [esp+0x10],0 / mov edi,[factors+ecx*4]":
--- every tile is scaled (the 100 % level too), by its light factor x (brightness + height boost).
--- esi still holds the tile's height here. Ends with the cmp the next jne reads.
+-- every tile is scaled (the 100 % level too) by its light factor x (brightness + height boost +
+-- hill shading) / 100. esi still holds the tile's height, [esp+0x28] points at the tile's entry in
+-- the minimap's tile list: the entry before it is the pixel to the left, 401 entries back (a 200
+-- and a 201 row) the pixel two rows above. Ground rising towards the top left is lit, falling shaded.
+-- Ends with the cmp the next jne reads.
 local HOOK_LIGHT = [[
   mov [esp + 0x78], eax
   mov edi, [ecx*4 + FACTORS]
   push eax
   push edx
+  push ebx
   mov eax, esi
   cmp eax, HEIGHT_TOP
   jbe tmc_low
@@ -880,11 +888,55 @@ tmc_low:
   mov ecx, HEIGHT_TOP
   div ecx
   add eax, BRIGHTNESS
+  mov ebx, eax
+  mov ecx, [esp + 0x28 + 12]
+  mov eax, [ecx - 4]
+  cmp eax, TILES
+  jae tmc_left_own
+  movzx edx, byte [eax + HEIGHTS]
+  jmp tmc_left_done
+tmc_left_own:
+  mov edx, esi
+tmc_left_done:
+  mov eax, [ecx - 401*4]
+  cmp eax, TILES
+  jae tmc_up_own
+  movzx eax, byte [eax + HEIGHTS]
+  jmp tmc_up_done
+tmc_up_own:
+  mov eax, esi
+tmc_up_done:
+  add edx, eax
+  mov eax, esi
+  add eax, eax
+  sub eax, edx
+  imul eax, eax, HILL
+  cdq
+  mov ecx, 40
+  idiv ecx
+  cmp eax, SHADE_MAX
+  jle tmc_s1
+  mov eax, SHADE_MAX
+tmc_s1:
+  mov ecx, eax
+  neg ecx
+  cmp ecx, SHADE_MAX
+  jle tmc_s2
+  xor eax, eax
+  sub eax, SHADE_MAX
+tmc_s2:
+  add ebx, eax
+  cmp ebx, 10
+  jge tmc_s3
+  mov ebx, 10
+tmc_s3:
+  mov eax, ebx
   imul eax, edi
   xor edx, edx
   mov ecx, 100
   div ecx
   mov edi, eax
+  pop ebx
   pop edx
   pop eax
   cmp dword [esp + 0x10], 0
@@ -999,6 +1051,7 @@ local function readSettings(config)
   S.brightness = num("brightness", 110, 50, 200)
   S.speckles = num("speckles", 50, 0, 100)
   S.slopeDark = num("slope_shading", 0, 0, 100)
+  S.hill = num("hill_shading", 100, 0, 300)
 end
 
 local function remember(address, size)
@@ -1090,12 +1143,13 @@ function M:enable(config)
     0x90 })
 
   -- brightness by height (and overall), on every minimap tile
-  if S.heightBoost ~= 0 or S.brightness ~= 100 or S.slopeDark ~= 100 then
+  if S.heightBoost ~= 0 or S.brightness ~= 100 or S.slopeDark ~= 100 or S.hill ~= 0 then
     -- the light factors with the slope darkening cut down
     local factors = core.allocate(32, true)
     for i = 1, 8 do core.writeInteger(factors + (i - 1) * 4, adjFactor(scales[i], S.slopeDark)) end
     local lightHook = core.allocateAssembly(HOOK_LIGHT, { FACTORS = factors,
       HEIGHT_TOP = HEIGHT_TOP, HEIGHT_BOOST = S.heightBoost, BRIGHTNESS = S.brightness,
+      TILES = TILES, HEIGHTS = A.height, HILL = S.hill, SHADE_MAX = SHADE_MAX,
       RESUME = light + 25 })
     remember(light, 25)
     local code = { 0xE9, core.itob(core.getRelativeAddress(light, lightHook, -5)) }
@@ -1120,9 +1174,9 @@ function M:enable(config)
   end
 
   log(INFO, string.format("%s: ready (table 0x%X, colours from each map %s, previews %s, speckles %d, slope shading %d, "
-    .. "raised ground own colour %s, height brightness +%d, brightness %d)",
+    .. "raised ground own colour %s, height brightness +%d, brightness %d, hill shading %d)",
     NAME, A.table, tostring(S.perMap), tostring(S.previews), S.speckles, S.slopeDark,
-    tostring(S.highOwn), S.heightBoost, S.brightness))
+    tostring(S.highOwn), S.heightBoost, S.brightness, S.hill))
 end
 
 function M:disable(config)

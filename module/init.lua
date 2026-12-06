@@ -127,6 +127,18 @@ local previewMap = nil      -- [stored old colour] = new 555, nil = rebuild
 local meanHeight = 0        -- the average ground height over all maps scanned (for previews)
 local heightTiles = 0
 local HEIGHT_WEIGHT_CAP = 400000
+-- Colour sets: every set of colours the minimap was drawn with gets a number, which a preview
+-- saved with it carries in palette entry 255 (0x8000 | number, never used by a pixel). With the
+-- pictures that map used, a tagged preview is redrawn from the pictures loaded now.
+local sets = {}             -- [id] = { b = brightness, h = height boost, s = shading,
+                            --          c = { [kind] = {r,g,b} }, u = { [kind] = {[key] = tiles} } }
+local setOrder = {}         -- ids, oldest first
+local nextSet = 1
+local currentSet = 0
+local lastSignature = nil
+local setMaps = {}          -- [id] = inverse map, this game
+local SET_KEEP = 150
+local SET_FRAMES = 24       -- pictures kept per kind and set
 local meanRaised = 0        -- the same for raised ground only
 local raisedTiles = 0
 local patched = {}
@@ -200,7 +212,8 @@ local function stored565(w)
 end
 
 -- The new words of a kind for a colour: the game's speckles kept around it, or flat.
-local function variantWords(kind, r, g, b)
+local function variantWords(kind, r, g, b, shading)
+  if shading == nil then shading = S.shading end
   local list = vanilla[kind]
   local mr, mg, mb = 0, 0, 0
   for _, v in ipairs(list) do
@@ -212,7 +225,7 @@ local function variantWords(kind, r, g, b)
   local out = {}
   for i, v in ipairs(list) do
     local nr, ng, nb = r, g, b
-    if S.shading then
+    if shading then
       local vr, vg, vb = from555(v[1])
       nr, ng, nb = r + vr - mr, g + vg - mg, b + vb - mb
     end
@@ -324,7 +337,7 @@ end
 local function pictureState()
   local is565 = (u32(A.pixfmt) == 0x565)
   if framesFormat ~= is565 then
-    frames, framesFormat, learned, previewMap = {}, is565, nil, nil
+    frames, framesFormat, learned, previewMap, setMaps = {}, is565, nil, nil, {}
   end
   return is565, u32(A.dataptr)
 end
@@ -375,6 +388,19 @@ local function loadUsage()
   if type(data.meanRaised) == "number" and type(data.raisedTiles) == "number" then
     meanRaised, raisedTiles = data.meanRaised, data.raisedTiles
   end
+  if type(data.sets) == "table" then
+    local ids = {}
+    for id, set in pairs(data.sets) do
+      if type(id) == "number" and type(set) == "table" and type(set.c) == "table" then
+        sets[id] = { b = tonumber(set.b) or 100, h = tonumber(set.h) or 0, s = set.s and true or false,
+          c = set.c, u = type(set.u) == "table" and set.u or nil, t = tonumber(set.t) or 0 }
+        ids[#ids + 1] = id
+      end
+    end
+    table.sort(ids, function(x, y) return sets[x].t < sets[y].t end)
+    setOrder = ids
+    if type(data.nextSet) == "number" then nextSet = data.nextSet end
+  end
   for _, info in ipairs(KINDS) do
     local u = data.usage[info.key]
     if dropSand and info.key == "sand" then u = nil end
@@ -405,6 +431,28 @@ local function saveUsage()
       for _, k in ipairs(keys) do parts[#parts + 1] = string.format("[%d]=%d", k, u[k]) end
       lines[#lines + 1] = "    " .. info.key .. " = { " .. table.concat(parts, ", ") .. " },"
     end
+  end
+  lines[#lines + 1] = "  },"
+  lines[#lines + 1] = "  nextSet = " .. nextSet .. ","
+  lines[#lines + 1] = "  sets = {"
+  for age, id in ipairs(setOrder) do
+    local set = sets[id]
+    local cs, us = {}, {}
+    for kind = 1, #KINDS do
+      local c = set.c[kind]
+      if type(c) == "table" then
+        cs[#cs + 1] = string.format("[%d]={%.1f,%.1f,%.1f}", kind, c[1], c[2], c[3])
+      end
+      local u = set.u and set.u[kind]
+      if type(u) == "table" then
+        local parts = {}
+        for k, n in pairs(u) do parts[#parts + 1] = string.format("[%d]=%d", k, n) end
+        us[#us + 1] = string.format("[%d]={%s}", kind, table.concat(parts, ","))
+      end
+    end
+    lines[#lines + 1] = string.format("    [%d] = { t = %d, b = %d, h = %d, s = %s, c = { %s }, u = %s },",
+      id, age, set.b, set.h, tostring(set.s), table.concat(cs, ", "),
+      set.u and ("{ " .. table.concat(us, ", ") .. " }") or "nil")
   end
   lines[#lines + 1] = "  },"
   lines[#lines + 1] = "}"
@@ -448,6 +496,48 @@ end
 ---------------------------------------------------------------------------------------------
 -- the whole-map scan (map start)
 ---------------------------------------------------------------------------------------------
+
+-- The colours just put in the table get a set number (the same as last time if nothing changed),
+-- which the save hook writes into every preview saved from now on.
+local function registerSet(colours, used, tilesOf)
+  local parts = { S.brightness, S.heightBoost, tostring(S.shading) }
+  for kind = 1, #KINDS do
+    local c = colours[kind]
+    parts[#parts + 1] = c and string.format("%d,%d,%d", clamp(c[1]), clamp(c[2]), clamp(c[3])) or "-"
+  end
+  local signature = table.concat(parts, ";")
+  if signature == lastSignature and sets[currentSet] then return false end
+  lastSignature = signature
+  local id = nextSet
+  nextSet = nextSet % 0x7FFF + 1
+  local u = nil
+  if S.perMap then
+    u = {}
+    for kind = 1, #KINDS do
+      if tilesOf[kind] >= MIN_TILES then
+        local keys = {}
+        for k in pairs(used[kind]) do keys[#keys + 1] = k end
+        table.sort(keys, function(x, y) return used[kind][x] > used[kind][y] end)
+        local top = {}
+        for i = 1, math.min(#keys, SET_FRAMES) do top[keys[i]] = used[kind][keys[i]] end
+        u[kind] = top
+      end
+    end
+  end
+  local copy = {}
+  for kind, c in pairs(colours) do copy[kind] = { c[1], c[2], c[3] } end
+  if sets[id] then
+    for i, old in ipairs(setOrder) do if old == id then table.remove(setOrder, i); break end end
+  end
+  sets[id] = { b = S.brightness, h = S.heightBoost, s = S.shading, c = copy, u = u }
+  setOrder[#setOrder + 1] = id
+  while #setOrder > SET_KEEP do
+    sets[table.remove(setOrder, 1)] = nil
+  end
+  currentSet = id
+  core.writeInteger(A.setId, id)
+  return true
+end
 
 local function scanMap()
   local is565, dataBase = pictureState()
@@ -548,7 +638,6 @@ local function scanMap()
     raisedTiles = w + raisedCount
   end
   learned, previewMap = nil, nil
-  saveUsage()
 
   local colours = {}
   local global = learnedColours()
@@ -568,7 +657,9 @@ local function scanMap()
     end
   end
   applyTable(colours)
-  log(INFO, NAME .. ": minimap colours - " .. table.concat(parts, ", "))
+  registerSet(colours, used, tilesOf)
+  saveUsage()
+  log(INFO, NAME .. ": minimap colours (set " .. currentSet .. ") - " .. table.concat(parts, ", "))
 end
 
 ---------------------------------------------------------------------------------------------
@@ -647,14 +738,95 @@ local function repairOverflow(state)
   return fixed
 end
 
+-- A tagged preview: every colour the set could produce (all speckles, light levels and heights)
+-- -> the same speckle, light level and height drawn with the pictures loaded now.
+local function setMap(id)
+  if setMaps[id] then return setMaps[id] end
+  local set = sets[id]
+  if not set then return nil end
+  local is565, dataBase = pictureState()
+  local global = learnedColours()
+  local _, firsts = groundRanges()
+  local plan = {}
+  for kind, info in ipairs(KINDS) do
+    local old = set.c[kind]
+    if info.offset and type(old) == "table" then
+      local now = global[kind]
+      local u = set.u and set.u[kind]
+      if type(u) == "table" then
+        local r, g, b, n = 0, 0, 0, 0
+        for key, tiles in pairs(u) do
+          local first = firsts[key >> 16]
+          if first and first > 0 then
+            local c = frameColour(first + (key & 0xFFFF), is565, dataBase)
+            if c then r, g, b, n = r + c[2] * tiles, g + c[3] * tiles, b + c[4] * tiles, n + tiles end
+          end
+        end
+        if n > 0 then now = { r / n, g / n, b / n } end
+      end
+      if now then
+        plan[#plan + 1] = { kind = kind, from = variantWords(kind, old[1], old[2], old[3], set.s),
+          to = variantWords(kind, now[1], now[2], now[3]) }
+      end
+    end
+  end
+  -- light levels x height steps, the most common (100 %, low ground) first
+  local steps = {}
+  local seen = {}
+  for _, factor in ipairs(scales) do
+    for h = 0, HEIGHT_TOP do
+      local bh = set.h > 0 and (h * set.h) // HEIGHT_TOP or 0
+      local key = factor * 1000 + bh
+      if not seen[key] then
+        seen[key] = true
+        local nowBoost = set.h > 0 and (bh * S.heightBoost) // set.h or (h * S.heightBoost) // HEIGHT_TOP
+        steps[#steps + 1] = { factor = factor, bh = bh, from = factor * (set.b + bh) // 100,
+          to = factor * (S.brightness + nowBoost) // 100 }
+      end
+    end
+  end
+  table.sort(steps, function(x, y)
+    local dx, dy = math.abs(x.factor - 100), math.abs(y.factor - 100)
+    if dx ~= dy then return dx < dy end
+    return x.bh < y.bh
+  end)
+  local map = {}
+  for _, st in ipairs(steps) do
+    for _, p in ipairs(plan) do
+      for i, w in ipairs(p.from) do
+        local new = scale555(p.to[i][1], st.to)
+        local k555, k565 = stored555(scale555(w[1], st.from)), stored565(scale565(w[2], st.from))
+        if map[k555] == nil then map[k555] = new end
+        if map[k565] == nil then map[k565] = new end
+      end
+    end
+  end
+  setMaps[id] = map
+  return map
+end
+
 local function recolourPalette(state)
   if not S.previews then return end
-  pcall(repairOverflow, state)
+  local palette = state + 0x4E244
   local _, dataBase = pictureState()
+  local marker = core.readSmallInteger(palette + 255 * 2) & 0xFFFF
+  if marker & 0x8000 ~= 0 and (marker & 0x7FFF) ~= 0 then
+    -- saved by this module: redraw from that set's pictures, as they look now
+    if dataBase == 0 then return end
+    local map = setMap(marker & 0x7FFF)
+    if not map then return end
+    for i = 0, 254 do
+      local at = palette + i * 2
+      local w = core.readSmallInteger(at) & 0xFFFF
+      local new = map[w]
+      if new ~= nil and new ~= w then core.writeSmallInteger(at, new) end
+    end
+    return
+  end
+  pcall(repairOverflow, state)
   if dataBase == 0 then return end
   local map = previewMap or buildPreviewMap()
   if next(map) == nil then return end
-  local palette = state + 0x4E244
   for i = 0, 255 do
     local at = palette + i * 2
     local w = core.readSmallInteger(at) & 0xFFFF
@@ -708,11 +880,15 @@ tmc_low:
 ]]
 
 -- Saving a preview: once the 256 palette colours are taken the game gives every further colour
--- index 0 (often a dark corner colour). This takes the nearest palette colour instead.
+-- index 0 (often a dark corner colour). This takes the nearest palette colour instead. Only 255
+-- colours are used: entry 255 carries the colour set number (0x8000 | set).
 -- ecx = the pixel's colour (screen format, low bits masked), [esp+0x18] the palette, edx pixel,
 -- ebp the index buffer. Replaces "cmp ebx,0x100 / jge full".
 local HOOK_PALETTE = [[
-  cmp ebx, 0x100
+  mov eax, [SETID]
+  or eax, 0x8000
+  mov [esp + 0x18 + 0x1FE], ax
+  cmp ebx, 0xFF
   jl ADD_NEW
   push ebx
   push ebp
@@ -772,7 +948,7 @@ tmc_c555:
   mov edi, edx
 tmc_worse:
   add edx, 1
-  cmp edx, 0x100
+  cmp edx, 0xFF
   jl tmc_next
   mov eax, edi
   pop edx
@@ -913,7 +1089,9 @@ function M:enable(config)
 
   -- saving a preview: nearest palette colour once all 256 are taken, instead of index 0
   local scratch = core.allocate(16, true)
+  A.setId = scratch + 12
   local paletteHook = core.allocateAssembly(HOOK_PALETTE, { PIXFMT = A.pixfmt, SCRATCH = scratch,
+    SETID = A.setId,
     ADD_NEW = paletteLoop + 0x25, DONE = paletteLoop + 0x3B })
   remember(paletteLoop + 0x1D, 8)
   core.writeCode(paletteLoop + 0x1D, { 0xE9,

@@ -19,7 +19,7 @@ their average colour instead:
 - Hill shading: ground rising towards the top left is lit and ground falling away is shaded, so
   hills, valleys and cliffs show on the minimap and the map previews (strength is a setting).
 - The game's light and dark speckles and its dark shading on slopes can be toned down or switched
-  off (by default the speckles are halved and slopes are not darkened).
+  off (by default the speckles are cut to 20 % and slopes are shaded like the normal game).
 - Raised ground keeps its own colour (the normal game paints everything higher up in one sand
   colour), and the minimap gets brighter the higher the ground is, so hills and plateaus stand out.
   Both the height brightness and the overall brightness can be set.

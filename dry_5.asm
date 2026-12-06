@@ -1,9 +1,9 @@
 use32
 org 0x30000000
-SURFACE = 0x2354794
+DOT_BACK = 0x0
 PITCH = 0x2354798
 DOT_SIZE = 0x2
-DOT_BACK = 0x0
+SURFACE = 0x2354794
   pushad
   mov eax, edi
   sub eax, [SURFACE]

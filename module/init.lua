@@ -114,12 +114,12 @@ local A = {}                -- addresses
 local S = {                 -- settings
   perMap = true,
   previews = true,
-  speckles = 50,            -- percent of the game's light/dark speckles kept
-  slopeDark = 0,            -- percent of the game's darkening on shaded slopes kept
+  speckles = 20,            -- percent of the game's light/dark speckles kept
+  slopeDark = 100,            -- percent of the game's darkening on shaded slopes kept
   highOwn = true,           -- raised ground keeps its own kind (the game makes it all sand)
-  heightBoost = 40,         -- percent brighter at HEIGHT_TOP
+  heightBoost = 50,         -- percent brighter at HEIGHT_TOP
   brightness = 110,         -- percent, all ground
-  hill = 100,               -- hill shading strength, percent
+  hill = 150,               -- hill shading strength, percent
   unitSize = 2,             -- unit dots on the minimap, pixels wide
 }
 
@@ -1135,11 +1135,11 @@ local function readSettings(config)
     if v > hi then v = hi end
     return v
   end
-  S.heightBoost = num("height_brightness", 40, 0, 150)
+  S.heightBoost = num("height_brightness", 50, 0, 150)
   S.brightness = num("brightness", 110, 50, 200)
-  S.speckles = num("speckles", 50, 0, 100)
-  S.slopeDark = num("slope_shading", 0, 0, 100)
-  S.hill = num("hill_shading", 100, 0, 300)
+  S.speckles = num("speckles", 20, 0, 100)
+  S.slopeDark = num("slope_shading", 100, 0, 100)
+  S.hill = num("hill_shading", 150, 0, 300)
   S.unitSize = num("unit_size", 2, 1, 5)
 end
 

@@ -21,13 +21,28 @@ options:
     display: Switch
     contents:
       value: true
-  - url: true-minimap-colours.shading
-    name: true-minimap-colours-shading
-    text: '{{shading}}'
-    tooltip: '{{shading_tooltip}}'
-    display: Switch
+  - url: true-minimap-colours.speckles
+    name: true-minimap-colours-speckles
+    text: '{{speckles}}'
+    tooltip: '{{speckles_tooltip}}'
+    display: Number
     contents:
-      value: true
+      type: integer
+      value: 50
+      min: 0
+      max: 100
+      step: 10
+  - url: true-minimap-colours.slope_shading
+    name: true-minimap-colours-slope-shading
+    text: '{{slope_shading}}'
+    tooltip: '{{slope_shading_tooltip}}'
+    display: Number
+    contents:
+      type: integer
+      value: 0
+      min: 0
+      max: 100
+      step: 10
   - url: true-minimap-colours.high_ground_own
     name: true-minimap-colours-high-ground-own
     text: '{{high_ground_own}}'

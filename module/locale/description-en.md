@@ -14,8 +14,8 @@ their average colour instead:
   the next game, also for maps you have not played yet.
 - **Map previews** in the load, save and map lists are recoloured to match, also for maps saved
   before. Maps saved with this module already store the new colours.
-- Each kind of ground keeps the game's light and dark speckles around its new colour (can be
-  switched off).
+- The game's light and dark speckles and its dark shading on slopes can be toned down or switched
+  off (by default the speckles are halved and slopes are not darkened).
 - Raised ground keeps its own colour (the normal game paints everything higher up in one sand
   colour), and the minimap gets brighter the higher the ground is, so hills and plateaus stand out.
   Both the height brightness and the overall brightness can be set.

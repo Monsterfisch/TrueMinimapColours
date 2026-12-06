@@ -111,7 +111,8 @@ local A = {}                -- addresses
 local S = {                 -- settings
   perMap = true,
   previews = true,
-  shading = true,
+  speckles = 50,            -- percent of the game's light/dark speckles kept
+  slopeDark = 0,            -- percent of the game's darkening on shaded slopes kept
   highOwn = true,           -- raised ground keeps its own kind (the game makes it all sand)
   heightBoost = 40,         -- percent brighter at HEIGHT_TOP
   brightness = 110,         -- percent, all ground
@@ -130,7 +131,7 @@ local HEIGHT_WEIGHT_CAP = 400000
 -- Colour sets: every set of colours the minimap was drawn with gets a number, which a preview
 -- saved with it carries in palette entry 255 (0x8000 | number, never used by a pixel). With the
 -- pictures that map used, a tagged preview is redrawn from the pictures loaded now.
-local sets = {}             -- [id] = { b = brightness, h = height boost, s = shading,
+local sets = {}             -- [id] = { b = brightness, h = height boost, s = speckles %, d = slope dark %,
                             --          c = { [kind] = {r,g,b} }, u = { [kind] = {[key] = tiles} } }
 local setOrder = {}         -- ids, oldest first
 local nextSet = 1
@@ -212,8 +213,15 @@ local function stored565(w)
 end
 
 -- The new words of a kind for a colour: the game's speckles kept around it, or flat.
-local function variantWords(kind, r, g, b, shading)
-  if shading == nil then shading = S.shading end
+-- the game's light factor (50..120 %) with only `dark` percent of its darkening kept
+local function adjFactor(f, dark)
+  if f >= 100 then return f end
+  return 100 - ((100 - f) * dark) // 100
+end
+
+local function variantWords(kind, r, g, b, speckles)
+  if speckles == nil then speckles = S.speckles end
+  local keep = speckles / 100
   local list = vanilla[kind]
   local mr, mg, mb = 0, 0, 0
   for _, v in ipairs(list) do
@@ -225,9 +233,9 @@ local function variantWords(kind, r, g, b, shading)
   local out = {}
   for i, v in ipairs(list) do
     local nr, ng, nb = r, g, b
-    if shading then
+    if keep > 0 then
       local vr, vg, vb = from555(v[1])
-      nr, ng, nb = r + vr - mr, g + vg - mg, b + vb - mb
+      nr, ng, nb = r + (vr - mr) * keep, g + (vg - mg) * keep, b + (vb - mb) * keep
     end
     out[i] = { to555(nr, ng, nb), to565(nr, ng, nb) }
   end
@@ -392,7 +400,10 @@ local function loadUsage()
     local ids = {}
     for id, set in pairs(data.sets) do
       if type(id) == "number" and type(set) == "table" and type(set.c) == "table" then
-        sets[id] = { b = tonumber(set.b) or 100, h = tonumber(set.h) or 0, s = set.s and true or false,
+        local sp = set.s
+        if sp == true then sp = 100 elseif sp == false or sp == nil then sp = 0 end
+        sets[id] = { b = tonumber(set.b) or 100, h = tonumber(set.h) or 0, s = tonumber(sp) or 100,
+          d = tonumber(set.d) or 100,
           c = set.c, u = type(set.u) == "table" and set.u or nil, t = tonumber(set.t) or 0 }
         ids[#ids + 1] = id
       end
@@ -450,8 +461,8 @@ local function saveUsage()
         us[#us + 1] = string.format("[%d]={%s}", kind, table.concat(parts, ","))
       end
     end
-    lines[#lines + 1] = string.format("    [%d] = { t = %d, b = %d, h = %d, s = %s, c = { %s }, u = %s },",
-      id, age, set.b, set.h, tostring(set.s), table.concat(cs, ", "),
+    lines[#lines + 1] = string.format("    [%d] = { t = %d, b = %d, h = %d, s = %d, d = %d, c = { %s }, u = %s },",
+      id, age, set.b, set.h, set.s, set.d, table.concat(cs, ", "),
       set.u and ("{ " .. table.concat(us, ", ") .. " }") or "nil")
   end
   lines[#lines + 1] = "  },"
@@ -500,7 +511,7 @@ end
 -- The colours just put in the table get a set number (the same as last time if nothing changed),
 -- which the save hook writes into every preview saved from now on.
 local function registerSet(colours, used, tilesOf)
-  local parts = { S.brightness, S.heightBoost, tostring(S.shading) }
+  local parts = { S.brightness, S.heightBoost, S.speckles, S.slopeDark }
   for kind = 1, #KINDS do
     local c = colours[kind]
     parts[#parts + 1] = c and string.format("%d,%d,%d", clamp(c[1]), clamp(c[2]), clamp(c[3])) or "-"
@@ -529,7 +540,7 @@ local function registerSet(colours, used, tilesOf)
   if sets[id] then
     for i, old in ipairs(setOrder) do if old == id then table.remove(setOrder, i); break end end
   end
-  sets[id] = { b = S.brightness, h = S.heightBoost, s = S.shading, c = copy, u = u }
+  sets[id] = { b = S.brightness, h = S.heightBoost, s = S.speckles, d = S.slopeDark, c = copy, u = u }
   setOrder[#setOrder + 1] = id
   while #setOrder > SET_KEEP do
     sets[table.remove(setOrder, 1)] = nil
@@ -694,7 +705,7 @@ local function buildPreviewMap()
   for _, factor in ipairs(factors) do
     for _, p in ipairs(plan) do
       for i, v in ipairs(vanilla[p.kind]) do
-        local new = scale555(p.words[i][1], factor * p.light // 100)
+        local new = scale555(p.words[i][1], adjFactor(factor, S.slopeDark) * p.light // 100)
         local k555, k565 = stored555(scale555(v[1], factor)), stored565(scale565(v[2], factor))
         if map[k555] == nil then map[k555] = new end
         if map[k565] == nil then map[k565] = new end
@@ -780,8 +791,9 @@ local function setMap(id)
       if not seen[key] then
         seen[key] = true
         local nowBoost = set.h > 0 and (bh * S.heightBoost) // set.h or (h * S.heightBoost) // HEIGHT_TOP
-        steps[#steps + 1] = { factor = factor, bh = bh, from = factor * (set.b + bh) // 100,
-          to = factor * (S.brightness + nowBoost) // 100 }
+        steps[#steps + 1] = { factor = factor, bh = bh,
+          from = adjFactor(factor, set.d) * (set.b + bh) // 100,
+          to = adjFactor(factor, S.slopeDark) * (S.brightness + nowBoost) // 100 }
       end
     end
   end
@@ -974,7 +986,6 @@ local function readSettings(config)
   end
   S.perMap = flag("per_map", true)
   S.previews = flag("previews", true)
-  S.shading = flag("shading", true)
   S.highOwn = flag("high_ground_own", true)
   local function num(name, default, lo, hi)
     local v = tonumber(config[name])
@@ -986,6 +997,8 @@ local function readSettings(config)
   end
   S.heightBoost = num("height_brightness", 40, 0, 150)
   S.brightness = num("brightness", 110, 50, 200)
+  S.speckles = num("speckles", 50, 0, 100)
+  S.slopeDark = num("slope_shading", 0, 0, 100)
 end
 
 local function remember(address, size)
@@ -1077,8 +1090,11 @@ function M:enable(config)
     0x90 })
 
   -- brightness by height (and overall), on every minimap tile
-  if S.heightBoost ~= 0 or S.brightness ~= 100 then
-    local lightHook = core.allocateAssembly(HOOK_LIGHT, { FACTORS = A.table,
+  if S.heightBoost ~= 0 or S.brightness ~= 100 or S.slopeDark ~= 100 then
+    -- the light factors with the slope darkening cut down
+    local factors = core.allocate(32, true)
+    for i = 1, 8 do core.writeInteger(factors + (i - 1) * 4, adjFactor(scales[i], S.slopeDark)) end
+    local lightHook = core.allocateAssembly(HOOK_LIGHT, { FACTORS = factors,
       HEIGHT_TOP = HEIGHT_TOP, HEIGHT_BOOST = S.heightBoost, BRIGHTNESS = S.brightness,
       RESUME = light + 25 })
     remember(light, 25)
@@ -1103,9 +1119,9 @@ function M:enable(config)
     core.writeCode(high + 3, { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 })
   end
 
-  log(INFO, string.format("%s: ready (table 0x%X, colours from each map %s, previews %s, shading %s, "
+  log(INFO, string.format("%s: ready (table 0x%X, colours from each map %s, previews %s, speckles %d, slope shading %d, "
     .. "raised ground own colour %s, height brightness +%d, brightness %d)",
-    NAME, A.table, tostring(S.perMap), tostring(S.previews), tostring(S.shading),
+    NAME, A.table, tostring(S.perMap), tostring(S.previews), S.speckles, S.slopeDark,
     tostring(S.highOwn), S.heightBoost, S.brightness))
 end
 

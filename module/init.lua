@@ -57,6 +57,11 @@ local AOB = {
   first = "8B 0D ? ? ? ? 8D 04 31 0F B7 0C 55",
   -- convertLoadedMinimapColors: lea esi,[ebx+0x4E244] / mov ecx,0x80 / lea edi,[esp+0x14] / rep movsd
   preview = "8D B3 44 E2 04 00 B9 80 00 00 00 8D 7C 24 14 F3 A5",
+  -- renderMinimapTileColors, after the colour is picked: cmp ecx,2 (light level 100 %) /
+  -- mov [esp+0x78],eax / je skip / cmp [esp+0x10],0 (555?) / mov edi,[ecx*4 + factors] / movzx ecx,ax
+  light = "83 F9 02 89 44 24 78 0F 84 ? ? ? ? 83 7C 24 10 00 8B 3C 8D ? ? ? ? 0F B7 C8",
+  -- ... "higher than 16: sand colour": cmp esi,0x10 / jg sand / test bl,2 / jne / test dl,8
+  high = "83 FE 10 0F 8F ? ? ? ? F6 C3 02 75 ? F6 C2 08",
 }
 
 -- The kinds of ground in the order renderMinimapTileColors tests them, with their place in the
@@ -89,12 +94,17 @@ local TILES = 80400
 local CHUNK = 4020          -- tiles read at once (80400 / 20)
 local MIN_TILES = 25        -- fewer tiles of a kind on a map: use the learned colour
 local USAGE_LIMIT = 4000000 -- counts are halved above this, so new maps still matter
+local HEIGHT_TOP = 200      -- the height at which the full height brightness is reached
+local SAVE_VERSION = 2
 
 local A = {}                -- addresses
 local S = {                 -- settings
   perMap = true,
   previews = true,
   shading = true,
+  highOwn = true,           -- raised ground keeps its own kind (the game makes it all sand)
+  heightBoost = 40,         -- percent brighter at HEIGHT_TOP
+  brightness = 110,         -- percent, all ground
 }
 
 local vanilla = {}          -- [kind] = { [variant] = { w555, w565 } }
@@ -301,7 +311,7 @@ local function classify(b0, b1, b2, b3, l2, h)
   if plain and l2 & 0x01 ~= 0 then return 11 end
   if b2 & 0x08 ~= 0 then return 12 end         -- iron 0x80000
   if b3 & 0xA0 ~= 0 then return 13 end         -- marsh 0x20000000, oil 0x80000000
-  if h > 16 then return KIND_SAND end          -- high ground uses the sand colours
+  if h > 16 and not S.highOwn then return KIND_SAND end -- the game: high ground is sand
   if l2 & 0x02 ~= 0 or b0 & 0x08 ~= 0 then return 14 end
   return 15
 end
@@ -321,6 +331,11 @@ local function loadUsage()
     log(WARNING, NAME .. ": could not read " .. SAVE_FILE .. ", starting fresh")
     return
   end
+  -- what is counted as which kind changed in version 2 (raised ground); start again then
+  if data.version ~= SAVE_VERSION or data.highOwn ~= S.highOwn then
+    log(INFO, NAME .. ": the learned colours were counted differently, learning again")
+    return
+  end
   for _, info in ipairs(KINDS) do
     local u = data.usage[info.key]
     if type(u) == "table" then
@@ -336,7 +351,7 @@ end
 local function saveUsage()
   local lines = { "-- " .. NAME .. ": which ground pictures each kind of ground used, over all maps",
     "-- (key = gm * 65536 + picture). Delete this file to forget them.", "return {",
-    "  version = 1,", "  usage = {" }
+    "  version = " .. SAVE_VERSION .. ",", "  highOwn = " .. tostring(S.highOwn) .. ",", "  usage = {" }
   for _, info in ipairs(KINDS) do
     local u = usage[info.key]
     if u and next(u) then
@@ -503,7 +518,7 @@ local function buildPreviewMap()
       for i, v in ipairs(vanilla[kind]) do
         for _, factor in ipairs(scales) do
           local old = scale555(v[1], factor)
-          if map[old] == nil then map[old] = scale555(words[i][1], factor) end
+          if map[old] == nil then map[old] = scale555(words[i][1], factor * S.brightness // 100) end
         end
       end
     end
@@ -555,6 +570,35 @@ tmc_orig:
   jmp RESUME
 ]]
 
+-- Replaces "cmp ecx,2 / mov [esp+0x78],eax / je skip / cmp [esp+0x10],0 / mov edi,[factors+ecx*4]":
+-- every tile is scaled (the 100 % level too), by its light factor x (brightness + height boost).
+-- esi still holds the tile's height here. Ends with the cmp the next jne reads.
+local HOOK_LIGHT = [[
+  mov [esp + 0x78], eax
+  mov edi, [ecx*4 + FACTORS]
+  push eax
+  push edx
+  mov eax, esi
+  cmp eax, HEIGHT_TOP
+  jbe tmc_low
+  mov eax, HEIGHT_TOP
+tmc_low:
+  imul eax, eax, HEIGHT_BOOST
+  xor edx, edx
+  mov ecx, HEIGHT_TOP
+  div ecx
+  add eax, BRIGHTNESS
+  imul eax, edi
+  xor edx, edx
+  mov ecx, 100
+  div ecx
+  mov edi, eax
+  pop edx
+  pop eax
+  cmp dword [esp + 0x10], 0
+  jmp RESUME
+]]
+
 local HOOK_PREVIEW = [[
   call PAD
   lea esi, [ebx + 0x4E244]
@@ -571,6 +615,17 @@ local function readSettings(config)
   S.perMap = flag("per_map", true)
   S.previews = flag("previews", true)
   S.shading = flag("shading", true)
+  S.highOwn = flag("high_ground_own", true)
+  local function num(name, default, lo, hi)
+    local v = tonumber(config[name])
+    if v == nil then v = default end
+    v = math.floor(v)
+    if v < lo then v = lo end
+    if v > hi then v = hi end
+    return v
+  end
+  S.heightBoost = num("height_brightness", 40, 0, 150)
+  S.brightness = num("brightness", 110, 50, 200)
 end
 
 local function remember(address, size)
@@ -584,6 +639,7 @@ function M:enable(config)
   local layers, sea, scaleAt = scan("layers"), scan("sea"), scan("scale")
   local pixfmt, tilefn, gfx = scan("pixfmt"), scan("tilefn"), scan("gfx")
   local img, data, first, preview = scan("img"), scan("data"), scan("first"), scan("preview")
+  local light, high = scan("light"), scan("high")
 
   A.logic = u32(layers + 3)
   A.logic2 = u32(layers + 13)
@@ -597,7 +653,7 @@ function M:enable(config)
   A.dataptr = u32(data + 9)
   A.first = u32(first + 2) - 14 * 4
 
-  if u32(scaleAt + 8) ~= A.table then
+  if u32(scaleAt + 8) ~= A.table or u32(light + 21) ~= A.table then
     error(NAME .. ": the minimap colour table is not where expected")
   end
   if u32(data + 3) + 4 ~= A.offs then
@@ -654,8 +710,27 @@ function M:enable(config)
   core.writeCode(preview, { 0xE8, core.itob(core.getRelativeAddress(preview, previewHook, -5)),
     0x90 })
 
-  log(INFO, string.format("%s: ready (table 0x%X, colours from each map %s, previews %s, shading %s)",
-    NAME, A.table, tostring(S.perMap), tostring(S.previews), tostring(S.shading)))
+  -- brightness by height (and overall), on every minimap tile
+  if S.heightBoost ~= 0 or S.brightness ~= 100 then
+    local lightHook = core.allocateAssembly(HOOK_LIGHT, { FACTORS = A.table,
+      HEIGHT_TOP = HEIGHT_TOP, HEIGHT_BOOST = S.heightBoost, BRIGHTNESS = S.brightness,
+      RESUME = light + 25 })
+    remember(light, 25)
+    local code = { 0xE9, core.itob(core.getRelativeAddress(light, lightHook, -5)) }
+    for _ = 1, 20 do code[#code + 1] = 0x90 end
+    core.writeCode(light, code)
+  end
+
+  -- raised ground keeps its own colour: the "higher than 16: sand" jump is removed
+  if S.highOwn then
+    remember(high + 3, 6)
+    core.writeCode(high + 3, { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 })
+  end
+
+  log(INFO, string.format("%s: ready (table 0x%X, colours from each map %s, previews %s, shading %s, "
+    .. "raised ground own colour %s, height brightness +%d, brightness %d)",
+    NAME, A.table, tostring(S.perMap), tostring(S.previews), tostring(S.shading),
+    tostring(S.highOwn), S.heightBoost, S.brightness))
 end
 
 function M:disable(config)

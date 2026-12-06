@@ -28,3 +28,32 @@ options:
     display: Switch
     contents:
       value: true
+  - url: true-minimap-colours.high_ground_own
+    name: true-minimap-colours-high-ground-own
+    text: '{{high_ground_own}}'
+    tooltip: '{{high_ground_own_tooltip}}'
+    display: Switch
+    contents:
+      value: true
+  - url: true-minimap-colours.height_brightness
+    name: true-minimap-colours-height-brightness
+    text: '{{height_brightness}}'
+    tooltip: '{{height_brightness_tooltip}}'
+    display: Number
+    contents:
+      type: integer
+      value: 40
+      min: 0
+      max: 150
+      step: 5
+  - url: true-minimap-colours.brightness
+    name: true-minimap-colours-brightness
+    text: '{{brightness}}'
+    tooltip: '{{brightness_tooltip}}'
+    display: Number
+    contents:
+      type: integer
+      value: 110
+      min: 50
+      max: 200
+      step: 5

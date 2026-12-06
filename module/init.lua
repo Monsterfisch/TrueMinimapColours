@@ -113,7 +113,10 @@ local usage = {}            -- [kind key] = { [gm * 65536 + picture] = tiles }
 local frames = {}           -- [frame] = { offset, r, g, b } or false (not a ground picture)
 local framesFormat = nil
 local learned = nil         -- [kind] = { r, g, b } from usage, nil = recompute
-local previewMap = nil      -- [old 555] = new 555, nil = rebuild
+local previewMap = nil      -- [stored old colour] = new 555, nil = rebuild
+local meanHeight = 0        -- the average ground height over all maps scanned (for previews)
+local heightTiles = 0
+local HEIGHT_WEIGHT_CAP = 400000
 local patched = {}
 
 local function u32(address)
@@ -164,6 +167,24 @@ local function scale555(w, factor)
   local b = ((w & 0x1F) * factor) // 100
   if b > 0x1F then b = 0x1F end
   return (r & 0x7C00) | (g & 0x3E0) | (b & 0x1F)
+end
+
+local function scale565(w, factor)
+  local r = ((w & 0xF800) * factor) // 100
+  if r > 0xF800 then r = 0xF800 end
+  local g = ((w & 0x7E0) * factor) // 100
+  if g > 0x7E0 then g = 0x7E0 end
+  local b = ((w & 0x1F) * factor) // 100
+  if b > 0x1F then b = 0x1F end
+  return (r & 0xF800) | (g & 0x7E0) | (b & 0x1F)
+end
+
+-- What generateMinimapImage stores for a screen colour: the low bit(s) of each channel dropped
+-- (mask 0xF79E in 555, 0xFBDE in 565), a 565 colour then turned into 555.
+local function stored555(w) return w & 0x779E end
+local function stored565(w)
+  w = w & 0xFBDE
+  return ((w >> 1) & 0x7FE0) | (w & 0x1F)
 end
 
 -- The new words of a kind for a colour: the game's speckles kept around it, or flat.
@@ -332,12 +353,14 @@ local function loadUsage()
     return
   end
   -- what is counted as which kind changed in version 2 (raised ground); start again then
-  if data.version ~= SAVE_VERSION or data.highOwn ~= S.highOwn then
-    log(INFO, NAME .. ": the learned colours were counted differently, learning again")
-    return
+  -- older files (or the other raised-ground setting) counted raised ground as sand: drop sand
+  local dropSand = (data.version ~= SAVE_VERSION or data.highOwn ~= S.highOwn)
+  if type(data.meanHeight) == "number" and type(data.heightTiles) == "number" then
+    meanHeight, heightTiles = data.meanHeight, data.heightTiles
   end
   for _, info in ipairs(KINDS) do
     local u = data.usage[info.key]
+    if dropSand and info.key == "sand" then u = nil end
     if type(u) == "table" then
       local clean = {}
       for k, v in pairs(u) do
@@ -351,7 +374,8 @@ end
 local function saveUsage()
   local lines = { "-- " .. NAME .. ": which ground pictures each kind of ground used, over all maps",
     "-- (key = gm * 65536 + picture). Delete this file to forget them.", "return {",
-    "  version = " .. SAVE_VERSION .. ",", "  highOwn = " .. tostring(S.highOwn) .. ",", "  usage = {" }
+    "  version = " .. SAVE_VERSION .. ",", "  highOwn = " .. tostring(S.highOwn) .. ",", "  meanHeight = " .. string.format("%.2f", meanHeight) .. ",",
+    "  heightTiles = " .. math.floor(heightTiles) .. ",", "  usage = {" }
   for _, info in ipairs(KINDS) do
     local u = usage[info.key]
     if u and next(u) then
@@ -411,6 +435,7 @@ local function scanMap()
   if dataBase == 0 then return end
   local ranges = groundRanges()
   local sums, tilesOf, used = {}, {}, {}
+  local heightSum, heightCount = 0, 0
   for kind = 1, #KINDS do sums[kind], tilesOf[kind], used[kind] = { 0, 0, 0 }, 0, {} end
 
   local rangeCount = #ranges
@@ -450,6 +475,9 @@ local function scanMap()
               local s = sums[kind]
               s[1], s[2], s[3] = s[1] + c[2], s[2] + c[3], s[3] + c[4]
               tilesOf[kind] = tilesOf[kind] + 1
+              local h = hh[k + 1] & 0xFF
+              heightSum = heightSum + (h < HEIGHT_TOP and h or HEIGHT_TOP)
+              heightCount = heightCount + 1
               local u = used[kind]
               u[key] = (u[key] or 0) + 1
             end
@@ -480,6 +508,11 @@ local function scanMap()
     end
   end
   if not any then return end
+  if heightCount > 0 then
+    local w = math.min(heightTiles, HEIGHT_WEIGHT_CAP)
+    meanHeight = (meanHeight * w + heightSum) / (w + heightCount)
+    heightTiles = w + heightCount
+  end
   learned, previewMap = nil, nil
   saveUsage()
 
@@ -511,14 +544,19 @@ end
 local function buildPreviewMap()
   local global = learnedColours()
   local map = {}
+  -- the live minimap's brightness, with the height boost of the average ground height (a saved
+  -- preview has no heights)
+  local light = S.brightness + math.floor(meanHeight * S.heightBoost / HEIGHT_TOP + 0.5)
   for kind in ipairs(KINDS) do
     local c = global[kind]
     if c then
       local words = variantWords(kind, c[1], c[2], c[3])
       for i, v in ipairs(vanilla[kind]) do
         for _, factor in ipairs(scales) do
-          local old = scale555(v[1], factor)
-          if map[old] == nil then map[old] = scale555(words[i][1], factor * S.brightness // 100) end
+          local new = scale555(words[i][1], factor * light // 100)
+          local k555, k565 = stored555(scale555(v[1], factor)), stored565(scale565(v[2], factor))
+          if map[k555] == nil then map[k555] = new end
+          if map[k565] == nil then map[k565] = new end
         end
       end
     end
@@ -538,19 +576,6 @@ local function recolourPalette(state)
     local at = palette + i * 2
     local w = core.readSmallInteger(at) & 0xFFFF
     local new = map[w]
-    if new == nil then
-      -- a saved palette can be a step off; take the nearest table colour within one step
-      local r, g, b = (w >> 10) & 31, (w >> 5) & 31, w & 31
-      local best = 4
-      for old, to in pairs(map) do
-        local dr = math.abs(((old >> 10) & 31) - r)
-        local dg = math.abs(((old >> 5) & 31) - g)
-        local db = math.abs((old & 31) - b)
-        if dr <= 1 and dg <= 1 and db <= 1 and dr + dg + db < best then
-          best, new = dr + dg + db, to
-        end
-      end
-    end
     if new ~= nil and new ~= w then core.writeSmallInteger(at, new) end
   end
 end

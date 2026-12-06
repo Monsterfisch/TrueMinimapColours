@@ -62,6 +62,11 @@ local AOB = {
   light = "83 F9 02 89 44 24 78 0F 84 ? ? ? ? 83 7C 24 10 00 8B 3C 8D ? ? ? ? 0F B7 C8",
   -- ... "higher than 16: sand colour": cmp esi,0x10 / jg sand / test bl,2 / jne / test dl,8
   high = "83 FE 10 0F 8F ? ? ? ? F6 C3 02 75 ? F6 C2 08",
+  -- generateMinimapImage (saving a preview): the 256 colour palette loop; +0x1D cmp ebx,0x100 /
+  -- jge full, +0x25 add the colour, +0x37 full: index 0, +0x3B next pixel
+  palette = "0F B7 0E 23 4C 24 14 33 C0 85 DB 7E 10 0F B7 7C 44 18 3B CF 74 1C 83 C0 01 3B C3 7C F0 "
+    .. "81 FB 00 01 00 00 7D 12 66 89 4C 5C 18 88 1C 2A 83 C3 01 EB 09 88 04 2A EB 04 C6 04 2A 00 "
+    .. "83 C2 01",
 }
 
 -- The kinds of ground in the order renderMinimapTileColors tests them, with their place in the
@@ -609,8 +614,42 @@ local function buildPreviewMap()
   return map
 end
 
+-- Old previews: every pixel whose colour came after the 256 palette colours were taken was saved
+-- as index 0. After the first pixel that got index 255, an index 0 is such a lost pixel: it takes
+-- the colour of the pixel above it (already repaired) or, failing that, its neighbour.
+local PREVIEW_SIZE = 200
+local function repairOverflow(state)
+  local at = state + 0x4E444
+  local count = PREVIEW_SIZE * PREVIEW_SIZE
+  local px = core.readBytes(at, count)
+  local start = nil
+  for i = 1, count do
+    px[i] = px[i] & 0xFF
+    if start == nil and px[i] == 255 then start = i end
+  end
+  if start == nil then return 0 end
+  local fixed = 0
+  for i = start + 1, count do
+    if px[i] == 0 then
+      local x = (i - 1) % PREVIEW_SIZE
+      local v = nil
+      if i > PREVIEW_SIZE and px[i - PREVIEW_SIZE] ~= 0 then v = px[i - PREVIEW_SIZE]
+      elseif x > 0 and px[i - 1] ~= 0 then v = px[i - 1]
+      else
+        for j = i + 1, i + PREVIEW_SIZE - 1 - x do
+          if px[j] ~= 0 then v = px[j]; break end
+        end
+      end
+      if v then px[i] = v; fixed = fixed + 1 end
+    end
+  end
+  if fixed > 0 then core.writeBytes(at, px) end
+  return fixed
+end
+
 local function recolourPalette(state)
   if not S.previews then return end
+  pcall(repairOverflow, state)
   local _, dataBase = pictureState()
   if dataBase == 0 then return end
   local map = previewMap or buildPreviewMap()
@@ -668,6 +707,82 @@ tmc_low:
   jmp RESUME
 ]]
 
+-- Saving a preview: once the 256 palette colours are taken the game gives every further colour
+-- index 0 (often a dark corner colour). This takes the nearest palette colour instead.
+-- ecx = the pixel's colour (screen format, low bits masked), [esp+0x18] the palette, edx pixel,
+-- ebp the index buffer. Replaces "cmp ebx,0x100 / jge full".
+local HOOK_PALETTE = [[
+  cmp ebx, 0x100
+  jl ADD_NEW
+  push ebx
+  push ebp
+  push esi
+  push edx
+  mov eax, ecx
+  cmp dword [PIXFMT], 0x565
+  jne tmc_t555
+  shr eax, 1
+  and eax, 0x7FE0
+  and ecx, 0x1F
+  or eax, ecx
+tmc_t555:
+  mov ecx, eax
+  shr ecx, 10
+  and ecx, 31
+  mov [SCRATCH], ecx
+  mov ecx, eax
+  shr ecx, 5
+  and ecx, 31
+  mov [SCRATCH + 4], ecx
+  and eax, 31
+  mov [SCRATCH + 8], eax
+  mov ebp, 0x7FFFFFFF
+  xor edi, edi
+  xor edx, edx
+tmc_next:
+  movzx eax, word [esp + edx*2 + 0x28]
+  cmp dword [PIXFMT], 0x565
+  jne tmc_c555
+  mov ecx, eax
+  shr eax, 1
+  and eax, 0x7FE0
+  and ecx, 0x1F
+  or eax, ecx
+tmc_c555:
+  mov ecx, eax
+  shr ecx, 10
+  and ecx, 31
+  sub ecx, [SCRATCH]
+  imul ecx, ecx
+  lea ebx, [ecx + ecx*2]
+  mov ecx, eax
+  shr ecx, 5
+  and ecx, 31
+  sub ecx, [SCRATCH + 4]
+  imul ecx, ecx
+  lea ebx, [ebx + ecx*4]
+  mov ecx, eax
+  and ecx, 31
+  sub ecx, [SCRATCH + 8]
+  imul ecx, ecx
+  lea ebx, [ebx + ecx*2]
+  cmp ebx, ebp
+  jae tmc_worse
+  mov ebp, ebx
+  mov edi, edx
+tmc_worse:
+  add edx, 1
+  cmp edx, 0x100
+  jl tmc_next
+  mov eax, edi
+  pop edx
+  pop esi
+  pop ebp
+  pop ebx
+  mov [edx + ebp], al
+  jmp DONE
+]]
+
 local HOOK_PREVIEW = [[
   call PAD
   lea esi, [ebx + 0x4E244]
@@ -709,6 +824,7 @@ function M:enable(config)
   local pixfmt, tilefn, gfx = scan("pixfmt"), scan("tilefn"), scan("gfx")
   local img, data, first, preview = scan("img"), scan("data"), scan("first"), scan("preview")
   local light, high = scan("light"), scan("high")
+  local paletteLoop = scan("palette")
 
   A.logic = u32(layers + 3)
   A.logic2 = u32(layers + 13)
@@ -794,6 +910,14 @@ function M:enable(config)
     for _ = 1, 20 do code[#code + 1] = 0x90 end
     core.writeCode(light, code)
   end
+
+  -- saving a preview: nearest palette colour once all 256 are taken, instead of index 0
+  local scratch = core.allocate(16, true)
+  local paletteHook = core.allocateAssembly(HOOK_PALETTE, { PIXFMT = A.pixfmt, SCRATCH = scratch,
+    ADD_NEW = paletteLoop + 0x25, DONE = paletteLoop + 0x3B })
+  remember(paletteLoop + 0x1D, 8)
+  core.writeCode(paletteLoop + 0x1D, { 0xE9,
+    core.itob(core.getRelativeAddress(paletteLoop + 0x1D, paletteHook, -5)), 0x90, 0x90, 0x90 })
 
   -- raised ground keeps its own colour: the "higher than 16: sand" jump is removed
   if S.highOwn then

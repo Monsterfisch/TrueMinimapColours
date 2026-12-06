@@ -67,6 +67,8 @@ local AOB = {
   palette = "0F B7 0E 23 4C 24 14 33 C0 85 DB 7E 10 0F B7 7C 44 18 3B CF 74 1C 83 C0 01 3B C3 7C F0 "
     .. "81 FB 00 01 00 00 7D 12 66 89 4C 5C 18 88 1C 2A 83 C3 01 EB 09 88 04 2A EB 04 C6 04 2A 00 "
     .. "83 C2 01",
+  -- drawMinimap: one unit pixel (4 in each exe: two loops for normal and Alt+R, two scales each)
+  unitpix = "8B 15 ? ? ? ? F7 E2 03 F8 66 8B 45 14 66 89 07",
 }
 
 -- The kinds of ground in the order renderMinimapTileColors tests them, with their place in the
@@ -118,6 +120,7 @@ local S = {                 -- settings
   heightBoost = 40,         -- percent brighter at HEIGHT_TOP
   brightness = 110,         -- percent, all ground
   hill = 100,               -- hill shading strength, percent
+  unitSize = 2,             -- unit dots on the minimap, pixels wide
 }
 
 local vanilla = {}          -- [kind] = { [variant] = { w555, w565 } }
@@ -1029,6 +1032,91 @@ local HOOK_PREVIEW = [[
   ret
 ]]
 
+-- Bigger units on the minimap: every unit pixel drawMinimap plots becomes a square of DOT_SIZE
+-- pixels, clipped to the minimap's screen rectangle (MinimapViewState +0x28/+0x2C x/y,
+-- +0x18/+0x1C width/height, written at the start of drawMinimap; [ebp-0x58] = the state).
+-- edi = the pixel's address on the screen surface. Keeps every register.
+local DOT_BODY = [[
+  pushad
+  mov eax, edi
+  sub eax, [SURFACE]
+  xor edx, edx
+  div dword [PITCH]
+  shr edx, 1
+  mov esi, [ebp - 0x58]
+  movzx ebp, word [ebp + 0x14]
+  sub edx, DOT_BACK
+  mov ecx, edx
+  add edx, DOT_SIZE - 1
+  mov ebx, [esi + 0x28]
+  cmp ecx, ebx
+  jge tmc_x0
+  mov ecx, ebx
+tmc_x0:
+  add ebx, [esi + 0x18]
+  dec ebx
+  cmp edx, ebx
+  jle tmc_x1
+  mov edx, ebx
+tmc_x1:
+  cmp ecx, edx
+  jg tmc_done
+  sub eax, DOT_BACK
+  lea ebx, [eax + DOT_SIZE - 1]
+  mov edi, [esi + 0x2C]
+  cmp eax, edi
+  jge tmc_y0
+  mov eax, edi
+tmc_y0:
+  add edi, [esi + 0x1C]
+  dec edi
+  cmp ebx, edi
+  jle tmc_y1
+  mov ebx, edi
+tmc_y1:
+  sub edx, ecx
+  inc edx
+  push edx
+  push ecx
+tmc_row:
+  cmp eax, ebx
+  jg tmc_rows_done
+  push eax
+  mul dword [PITCH]
+  add eax, [SURFACE]
+  mov edi, [esp + 4]
+  lea edi, [eax + edi*2]
+  mov ecx, [esp + 8]
+  mov eax, ebp
+  cld
+  rep stosw
+  pop eax
+  inc eax
+  jmp tmc_row
+tmc_rows_done:
+  add esp, 8
+tmc_done:
+  popad
+]]
+
+-- called instead of the game's "mov ax,[ebp+0x14] / mov [edi],ax"
+local HOOK_DOT_GAME = DOT_BODY .. [[
+  mov ax, [ebp + 0x14]
+  mov [edi], ax
+  ret
+]]
+
+-- called instead of Full Minimap's "mov di,[ebp+0x14] / mov [ecx+eax*2],di"
+local HOOK_DOT_FULL = [[
+  push edi
+  lea edi, [ecx + eax*2]
+]] .. DOT_BODY .. [[
+  pop edi
+  mov di, [ebp + 0x14]
+  mov [ecx + eax*2], di
+  ret
+]]
+
 local function readSettings(config)
   config = config or {}
   local function flag(name, default)
@@ -1052,6 +1140,7 @@ local function readSettings(config)
   S.speckles = num("speckles", 50, 0, 100)
   S.slopeDark = num("slope_shading", 0, 0, 100)
   S.hill = num("hill_shading", 100, 0, 300)
+  S.unitSize = num("unit_size", 2, 1, 5)
 end
 
 local function remember(address, size)
@@ -1067,6 +1156,18 @@ function M:enable(config)
   local img, data, first, preview = scan("img"), scan("data"), scan("first"), scan("preview")
   local light, high = scan("light"), scan("high")
   local paletteLoop = scan("palette")
+  local unitSites = {}
+  do
+    local at = scan("unitpix")
+    while at and at ~= 0 and #unitSites < 8 do
+      unitSites[#unitSites + 1] = at + 10
+      local ok, nxt = pcall(core.scanForAOB, AOB.unitpix, at + 1, at + 0x600)
+      at = ok and nxt or nil
+    end
+    if #unitSites ~= 4 then
+      error(NAME .. ": found " .. #unitSites .. " minimap unit pixels, expected 4")
+    end
+  end
 
   A.logic = u32(layers + 3)
   A.logic2 = u32(layers + 13)
@@ -1173,10 +1274,46 @@ function M:enable(config)
     core.writeCode(high + 3, { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 })
   end
 
+  -- bigger unit dots: the game's four unit pixels, and Full Minimap's own (it replaces the
+  -- scaled loops with a jump to its code, 0x26 after the first and third pixel)
+  local fullSites = 0
+  if S.unitSize > 1 then
+    -- "mov edx,[pitch]" sits 8 bytes before each pixel; the surface pointer is the dword before it
+    local values = { PITCH = u32(unitSites[1] - 8) }
+    values.SURFACE = values.PITCH - 4
+    values.DOT_SIZE = S.unitSize
+    values.DOT_BACK = (S.unitSize - 1) // 2
+    local game = core.allocateAssembly(HOOK_DOT_GAME, values)
+    local full = core.allocateAssembly(HOOK_DOT_FULL, values)
+    for _, site in ipairs(unitSites) do
+      remember(site, 7)
+      core.writeCode(site, { 0xE8, core.itob(core.getRelativeAddress(site, game, -5)), 0x90, 0x90 })
+    end
+    for _, i in ipairs({ 1, 3 }) do
+      local jump = unitSites[i] + 0x26
+      if (core.readByte(jump) & 0xFF) == 0xE9 then
+        local stub = callTarget(jump)
+        for k = 0, 0x180 do
+          local b = core.readBytes(stub + k, 8)
+          if (b[1] & 0xFF) == 0x66 and (b[2] & 0xFF) == 0x8B and (b[3] & 0xFF) == 0x7D
+            and (b[4] & 0xFF) == 0x14 and (b[5] & 0xFF) == 0x66 and (b[6] & 0xFF) == 0x89
+            and (b[7] & 0xFF) == 0x3C and (b[8] & 0xFF) == 0x41 then
+            remember(stub + k, 8)
+            core.writeCode(stub + k, { 0xE8, core.itob(core.getRelativeAddress(stub + k, full, -5)),
+              0x90, 0x90, 0x90 })
+            fullSites = fullSites + 1
+            break
+          end
+        end
+      end
+    end
+  end
+
   log(INFO, string.format("%s: ready (table 0x%X, colours from each map %s, previews %s, speckles %d, slope shading %d, "
-    .. "raised ground own colour %s, height brightness +%d, brightness %d, hill shading %d)",
+    .. "raised ground own colour %s, height brightness +%d, brightness %d, hill shading %d, "
+    .. "unit dots %d px, Full Minimap unit pixels %d)",
     NAME, A.table, tostring(S.perMap), tostring(S.previews), S.speckles, S.slopeDark,
-    tostring(S.highOwn), S.heightBoost, S.brightness, S.hill))
+    tostring(S.highOwn), S.heightBoost, S.brightness, S.hill, S.unitSize, fullSites))
 end
 
 function M:disable(config)

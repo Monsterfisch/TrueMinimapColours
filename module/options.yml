@@ -83,3 +83,14 @@ options:
       min: 50
       max: 200
       step: 5
+  - url: true-minimap-colours.unit_size
+    name: true-minimap-colours-unit-size
+    text: '{{unit_size}}'
+    tooltip: '{{unit_size_tooltip}}'
+    display: Number
+    contents:
+      type: integer
+      value: 2
+      min: 1
+      max: 5
+      step: 1

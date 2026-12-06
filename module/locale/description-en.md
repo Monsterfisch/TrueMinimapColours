@@ -14,6 +14,8 @@ their average colour instead:
   the next game, also for maps you have not played yet.
 - **Map previews** in the load, save and map lists are recoloured to match, also for maps saved
   before. Maps saved with this module already store the new colours.
+- Units are drawn bigger on the minimap so they are easier to see (dot size is a setting,
+  1 = like the normal game).
 - Hill shading: ground rising towards the top left is lit and ground falling away is shaded, so
   hills, valleys and cliffs show on the minimap and the map previews (strength is a setting).
 - The game's light and dark speckles and its dark shading on slopes can be toned down or switched

@@ -1,0 +1,8 @@
+group: "True minimap colours"
+group_descr: "The minimap and the map previews use the real colours of the ground pictures you see in the game (sand, grass, scrub, rocks, sea, marsh ...), also with texture packs, instead of the game's fixed colours."
+per_map: "Colours from each map"
+per_map_tooltip: "On: when a map starts, every kind of ground gets the average colour of exactly the ground pictures drawn on that map. Off: every map uses the colours learned from all maps played so far."
+previews: "Recolour map previews"
+previews_tooltip: "On: the small map previews in the load, save and map lists get the new ground colours too, also for maps saved before this module. Maps you save with this module already store the new colours."
+shading: "Keep the minimap's shade pattern"
+shading_tooltip: "On: the game's light and dark speckles stay, around the new colour. Off: each kind of ground is one flat colour."

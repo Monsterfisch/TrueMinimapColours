@@ -1,0 +1,10 @@
+name: true-minimap-colours
+display-name: True Minimap Colours
+type: module
+version: 1.0.0
+author: Monsterfish
+meta:
+  version: 1.0.0
+game:
+- SHC==1.41
+- SHCE==1.41

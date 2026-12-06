@@ -1,0 +1,667 @@
+-- True Minimap Colours
+--
+-- The game paints the minimap from one fixed colour table (OpenSHC MiniMapDefinedData, VAN
+-- 0xB39364): renderMinimapTileColors (VAN 0x4B58D0) sorts every tile into a kind of ground by its
+-- logic flags (sea, ford, river, boulders, rocks, pebbles, sand, beach, grass, thick scrub, scrub,
+-- iron, marsh/oil, stony earth, earth), picks one of 4 or 8 speckle variants of that kind with the
+-- tile's random layer, darkens or lightens it by the tile's light level and stores the word in
+-- the minimap cache. Every minimap picture - the in-game minimap, Full Minimap's big map, the
+-- preview stored in a saved map or game - comes out of that table.
+--
+-- This module rewrites the table from the real ground pictures:
+--
+--   * Every tile's ground picture is in the GfxLayer (TileMapState +0x52480): a global frame
+--     number. Its pixels are at [TextureRenderCore +0x78] + offsets[frame], 512 bytes of tile
+--     diamond (256 pixels) and, when the frame header's byte +0xC is set, a TGX part above it
+--     (cliff faces, rocks), all already in the screen's pixel format. Texture mods that replace
+--     pictures in memory are read as they are.
+--   * When the game redraws the whole minimap (setTileColorsDependingOnMapSize(0, 100): map
+--     start, editor load, rotation) a small asm filter calls lua, which averages the pictures of
+--     every kind of ground over the map (only frames of the ground .gm1 files count, buildings
+--     and walls on top are skipped) and writes the new colours into the table before the game
+--     draws with it.
+--   * Which pictures each kind of ground used is remembered (ucp/true-minimap-colours.lua), so the
+--     colours of all maps can be computed again from the loaded pictures in the next game.
+--   * Saved previews are 8 bit pictures with a 256 colour palette (555). convertLoadedMinimapColors
+--     (VAN 0x4B6320) gets a hook right before it reads the palette: every palette colour that is a
+--     colour the game's table can produce is swapped for the matching new colour.
+
+local M = {}
+
+local NAME = "true-minimap-colours"
+local SAVE_FILE = "ucp/true-minimap-colours.lua"
+
+local AOB = {
+  -- renderMinimapTileColors: the tile's logic layer, logic2 layer, random layer, height
+  layers = "8B 14 8D ? ? ? ? F6 C2 30 0F BE 99 ? ? ? ? 0F BF 04 4D ? ? ? ? 0F B6 B1 ? ? ? ? "
+    .. "0F B6 89 ? ? ? ? 74",
+  -- ... its sea branch: movzx eax, word [eax*2 + table+0x24]
+  sea = "74 07 33 C0 E9 ? ? ? ? F6 C2 01 74 17 8B 54 24 10 83 E0 07 8D 04 42 0F B7 04 45",
+  -- ... the light level factors: mov edi, [ecx*4 + table]
+  scale = "83 7C 24 10 00 8B 3C 8D ? ? ? ? 0F B7 C8",
+  -- ... the pixel format (0x565 or 0x555)
+  pixfmt = "81 3D ? ? ? ? 65 05 00 00 89 44 24 24 75",
+  -- ... its first bytes
+  tilefn = "83 EC 58 53 55 81 C1 44 71 02 00 56",
+  -- setMapPropertyDependingOnMapSize / setTileColorsDependingOnMapSize, twins: the second calls
+  -- renderMinimapTileColors
+  pair = "81 3D ? ? ? ? C8 00 00 00 8B 44 24 08 8B 54 24 04 50 52 7E 0E 6A 01 6A 02 6A 04 E8",
+  -- renderMap: movzx eax, word [ebp*2 + GfxLayer] / add eax, [edx*4 + anim] / mov [image], eax
+  gfx = "0F B7 04 6D ? ? ? ? 03 04 95 ? ? ? ? A3",
+  -- transformTilesetToRGB565: image offsets, image headers (+0xC), image sizes
+  img = "8B 04 B5 ? ? ? ? 57 8D 3C B5 ? ? ? ? 50 E8 ? ? ? ? 8B D6 C1 E2 04 80 BA ? ? ? ? 00 74 ? "
+    .. "8B 04 B5 ? ? ? ? 8B 51 78",
+  -- a tile draw: mov eax, [edx*4 + offsets-4] / add eax, [TextureRenderCore+0x78]
+  data = "8B 04 95 ? ? ? ? 03 05 ? ? ? ? 8B 4C 24 18 8B 54 24 14 50 51",
+  -- farmland: mov ecx, [first frame of gm 14] / lea eax,[ecx+esi] / movzx ecx, word [GfxLayer]
+  first = "8B 0D ? ? ? ? 8D 04 31 0F B7 0C 55",
+  -- convertLoadedMinimapColors: lea esi,[ebx+0x4E244] / mov ecx,0x80 / lea edi,[esp+0x14] / rep movsd
+  preview = "8D B3 44 E2 04 00 B9 80 00 00 00 8D 7C 24 14 F3 A5",
+}
+
+-- The kinds of ground in the order renderMinimapTileColors tests them, with their place in the
+-- colour table (pairs of words: 555, 565) and their number of speckle variants.
+local KINDS = {
+  { key = "sea", offset = 0x24, variants = 8 },
+  { key = "ford", offset = 0x54, variants = 4 },
+  { key = "river", offset = 0x44, variants = 4 },
+  { key = "boulders", offset = 0x84, variants = 8 },
+  { key = "rocks", offset = 0xA4, variants = 4 },
+  { key = "pebbles", offset = 0xB4, variants = 4 },
+  { key = "sand", offset = 0x154, variants = 4 },
+  { key = "beach", offset = 0xD4, variants = 4 },
+  { key = "grass", offset = 0x184, variants = 4 },
+  { key = "thick_scrub", offset = 0x174, variants = 4 },
+  { key = "scrub", offset = 0x164, variants = 4 },
+  { key = "iron", offset = 0xE4, variants = 4 },
+  { key = "marsh", offset = 0xF4, variants = 4 },
+  { key = "stony_earth", offset = 0x124, variants = 8 },
+  { key = "earth", offset = 0x104, variants = 8 },
+}
+local KIND_SAND = 7
+
+-- the ground .gm1 files (OpenSHC GmID): tile_land8, tile_sea8, tile_cliffs, tile_land3,
+-- tile_land_macros, tile_rocks8, tile_land_and_stones, tile_sea_new_01
+local GROUND_GMS = { 2, 5, 9, 12, 55, 56, 60, 166 }
+local GM_SLOTS = 240
+
+local TILES = 80400
+local CHUNK = 4020          -- tiles read at once (80400 / 20)
+local MIN_TILES = 25        -- fewer tiles of a kind on a map: use the learned colour
+local USAGE_LIMIT = 4000000 -- counts are halved above this, so new maps still matter
+
+local A = {}                -- addresses
+local S = {                 -- settings
+  perMap = true,
+  previews = true,
+  shading = true,
+}
+
+local vanilla = {}          -- [kind] = { [variant] = { w555, w565 } }
+local scales = {}           -- the eight light level factors (percent)
+local usage = {}            -- [kind key] = { [gm * 65536 + picture] = tiles }
+local frames = {}           -- [frame] = { offset, r, g, b } or false (not a ground picture)
+local framesFormat = nil
+local learned = nil         -- [kind] = { r, g, b } from usage, nil = recompute
+local previewMap = nil      -- [old 555] = new 555, nil = rebuild
+local patched = {}
+
+local function u32(address)
+  return core.readInteger(address) & 0xFFFFFFFF
+end
+
+local function scan(name)
+  local ok, address = pcall(core.scanForAOB, AOB[name])
+  if not ok or address == nil or address == 0 then
+    error(NAME .. ": could not find " .. name .. " - this game version is not supported")
+  end
+  return address
+end
+
+local function callTarget(at)
+  return (at + 5 + core.readInteger(at + 1)) & 0xFFFFFFFF
+end
+
+---------------------------------------------------------------------------------------------
+-- colours
+---------------------------------------------------------------------------------------------
+
+local function clamp(v)
+  v = math.floor(v + 0.5)
+  if v < 0 then return 0 end
+  if v > 255 then return 255 end
+  return v
+end
+
+local function from555(w)
+  return ((w >> 10) & 31) * 255 / 31, ((w >> 5) & 31) * 255 / 31, (w & 31) * 255 / 31
+end
+
+local function to555(r, g, b)
+  return ((clamp(r) >> 3) << 10) | ((clamp(g) >> 3) << 5) | (clamp(b) >> 3)
+end
+
+local function to565(r, g, b)
+  return ((clamp(r) >> 3) << 11) | ((clamp(g) >> 2) << 5) | (clamp(b) >> 3)
+end
+
+-- the game's light level step on a 555 word (renderMinimapTileColors, 555 branch)
+local function scale555(w, factor)
+  local r = ((w & 0x7C00) * factor) // 100
+  if r > 0x7C00 then r = 0x7C00 end
+  local g = ((w & 0x3E0) * factor) // 100
+  if g > 0x3E0 then g = 0x3E0 end
+  local b = ((w & 0x1F) * factor) // 100
+  if b > 0x1F then b = 0x1F end
+  return (r & 0x7C00) | (g & 0x3E0) | (b & 0x1F)
+end
+
+-- The new words of a kind for a colour: the game's speckles kept around it, or flat.
+local function variantWords(kind, r, g, b)
+  local list = vanilla[kind]
+  local mr, mg, mb = 0, 0, 0
+  for _, v in ipairs(list) do
+    local vr, vg, vb = from555(v[1])
+    mr, mg, mb = mr + vr, mg + vg, mb + vb
+  end
+  local n = #list
+  mr, mg, mb = mr / n, mg / n, mb / n
+  local out = {}
+  for i, v in ipairs(list) do
+    local nr, ng, nb = r, g, b
+    if S.shading then
+      local vr, vg, vb = from555(v[1])
+      nr, ng, nb = r + vr - mr, g + vg - mg, b + vb - mb
+    end
+    out[i] = { to555(nr, ng, nb), to565(nr, ng, nb) }
+  end
+  return out
+end
+
+-- colours: [kind] = { r, g, b } or nil (= the game's own colours)
+local function applyTable(colours)
+  for kind, info in ipairs(KINDS) do
+    local c = colours[kind]
+    local words = c and variantWords(kind, c[1], c[2], c[3]) or vanilla[kind]
+    for i, w in ipairs(words) do
+      local at = A.table + info.offset + (i - 1) * 4
+      core.writeSmallInteger(at, w[1])
+      core.writeSmallInteger(at + 2, w[2])
+    end
+  end
+end
+
+---------------------------------------------------------------------------------------------
+-- ground pictures
+---------------------------------------------------------------------------------------------
+
+-- The first frame of every gm and, for the ground gms, the frame range they own.
+local function groundRanges()
+  local firsts = {}
+  for g = 0, GM_SLOTS - 1 do firsts[g] = u32(A.first + g * 4) end
+  local ranges = {}
+  for _, g in ipairs(GROUND_GMS) do
+    local s = firsts[g]
+    if s > 0 then
+      local e = s + 4096
+      for h = 0, GM_SLOTS - 1 do
+        local x = firsts[h]
+        if x > s and x < e then e = x end
+      end
+      ranges[#ranges + 1] = { s, e, g }
+    end
+  end
+  return ranges, firsts
+end
+
+local function pixelSum(w, is565, acc)
+  if is565 then
+    acc[1] = acc[1] + ((w >> 11) & 31) * 255 / 31
+    acc[2] = acc[2] + ((w >> 5) & 63) * 255 / 63
+  else
+    acc[1] = acc[1] + ((w >> 10) & 31) * 255 / 31
+    acc[2] = acc[2] + ((w >> 5) & 31) * 255 / 31
+  end
+  acc[3] = acc[3] + (w & 31) * 255 / 31
+end
+
+-- The average colour of one tile picture: the diamond and the TGX part above it.
+-- Returns { offset, r, g, b } or false.
+local function frameColour(f, is565, dataBase)
+  local offset = u32(A.offs + f * 4)
+  local known = frames[f]
+  if known ~= nil and (known == false or known[1] == offset) then return known end
+  local header = A.hdr + f * 16
+  if (core.readSmallInteger(header) & 0xFFFF) ~= 30 then
+    frames[f] = false
+    return false
+  end
+  local base = dataBase + offset
+  local acc = { 0, 0, 0 }
+  local count = 256
+  local px = core.readBytes(base, 512)
+  for i = 1, 512, 2 do
+    pixelSum((px[i] & 0xFF) | ((px[i + 1] & 0xFF) << 8), is565, acc)
+  end
+  if (core.readByte(header + 0xC) & 0xFF) ~= 0 then
+    local size = u32(A.sizes + f * 4) - 512
+    if size > 0 and size < 0x100000 then
+      local t = core.readBytes(base + 512, size)
+      local i = 1
+      while i <= size do
+        local b = t[i] & 0xFF
+        local kind, len = b >> 5, (b & 0x1F) + 1
+        i = i + 1
+        if kind == 0 then
+          for _ = 1, len do
+            if i + 1 > size then break end
+            pixelSum((t[i] & 0xFF) | ((t[i + 1] & 0xFF) << 8), is565, acc)
+            i = i + 2
+          end
+          count = count + len
+        elseif kind == 2 then
+          if i + 1 > size then break end
+          local w = (t[i] & 0xFF) | ((t[i + 1] & 0xFF) << 8)
+          i = i + 2
+          for _ = 1, len do pixelSum(w, is565, acc) end
+          count = count + len
+        elseif kind ~= 1 and kind ~= 4 then
+          break
+        end
+      end
+    end
+  end
+  local result = { offset, acc[1] / count, acc[2] / count, acc[3] / count }
+  frames[f] = result
+  return result
+end
+
+local function pictureState()
+  local is565 = (u32(A.pixfmt) == 0x565)
+  if framesFormat ~= is565 then
+    frames, framesFormat, learned, previewMap = {}, is565, nil, nil
+  end
+  return is565, u32(A.dataptr)
+end
+
+-- The kind of ground of a tile, exactly like renderMinimapTileColors (nil = black border).
+local function classify(b0, b1, b2, b3, l2, h)
+  if b0 & 0x30 ~= 0 then return nil end
+  if b0 & 0x01 ~= 0 then return 1 end          -- sea
+  if b2 & 0x20 ~= 0 then return 2 end          -- ford 0x200000
+  if b2 & 0x10 ~= 0 then return 3 end          -- river 0x100000
+  if b2 & 0x02 ~= 0 then return 4 end          -- boulders 0x20000
+  if b0 & 0x80 ~= 0 then return 5 end          -- rocks
+  if b2 & 0x04 ~= 0 then return 6 end          -- pebbles 0x40000
+  if l2 & 0x40 ~= 0 then return 7 end          -- driven sand
+  if l2 & 0x20 ~= 0 then return 8 end          -- beach
+  local plain = b1 & 0x80 ~= 0                 -- 0x8000
+  if plain and l2 & 0x10 ~= 0 then return 9 end
+  if plain and l2 & 0x80 ~= 0 then return 10 end
+  if plain and l2 & 0x01 ~= 0 then return 11 end
+  if b2 & 0x08 ~= 0 then return 12 end         -- iron 0x80000
+  if b3 & 0xA0 ~= 0 then return 13 end         -- marsh 0x20000000, oil 0x80000000
+  if h > 16 then return KIND_SAND end          -- high ground uses the sand colours
+  if l2 & 0x02 ~= 0 or b0 & 0x08 ~= 0 then return 14 end
+  return 15
+end
+
+---------------------------------------------------------------------------------------------
+-- learned colours (all maps)
+---------------------------------------------------------------------------------------------
+
+local function loadUsage()
+  local ok, file = pcall(io.open, SAVE_FILE, "rb")
+  if not ok or file == nil then return end
+  local text = file:read("*a")
+  file:close()
+  local chunk = load(text, "saved colours", "t", {})
+  local okRun, data = pcall(chunk or function() return nil end)
+  if not okRun or type(data) ~= "table" or type(data.usage) ~= "table" then
+    log(WARNING, NAME .. ": could not read " .. SAVE_FILE .. ", starting fresh")
+    return
+  end
+  for _, info in ipairs(KINDS) do
+    local u = data.usage[info.key]
+    if type(u) == "table" then
+      local clean = {}
+      for k, v in pairs(u) do
+        if type(k) == "number" and type(v) == "number" and v > 0 then clean[k] = v end
+      end
+      usage[info.key] = clean
+    end
+  end
+end
+
+local function saveUsage()
+  local lines = { "-- " .. NAME .. ": which ground pictures each kind of ground used, over all maps",
+    "-- (key = gm * 65536 + picture). Delete this file to forget them.", "return {",
+    "  version = 1,", "  usage = {" }
+  for _, info in ipairs(KINDS) do
+    local u = usage[info.key]
+    if u and next(u) then
+      local keys = {}
+      for k in pairs(u) do keys[#keys + 1] = k end
+      table.sort(keys)
+      local parts = {}
+      for _, k in ipairs(keys) do parts[#parts + 1] = string.format("[%d]=%d", k, u[k]) end
+      lines[#lines + 1] = "    " .. info.key .. " = { " .. table.concat(parts, ", ") .. " },"
+    end
+  end
+  lines[#lines + 1] = "  },"
+  lines[#lines + 1] = "}"
+  local ok, file = pcall(io.open, SAVE_FILE, "wb")
+  if not ok or file == nil then
+    log(WARNING, NAME .. ": could not write " .. SAVE_FILE)
+    return
+  end
+  file:write(table.concat(lines, "\n"), "\n")
+  file:close()
+end
+
+-- The colour of every kind from the pictures all maps used, read from the pictures loaded now.
+local function learnedColours()
+  if learned then return learned end
+  local is565, dataBase = pictureState()
+  if dataBase == 0 then return {} end
+  local _, firsts = groundRanges()
+  local out = {}
+  for kind, info in ipairs(KINDS) do
+    local u = usage[info.key]
+    if u then
+      local r, g, b, n = 0, 0, 0, 0
+      for key, tiles in pairs(u) do
+        local gm, picture = key >> 16, key & 0xFFFF
+        local first = firsts[gm]
+        if first and first > 0 then
+          local c = frameColour(first + picture, is565, dataBase)
+          if c then
+            r, g, b, n = r + c[2] * tiles, g + c[3] * tiles, b + c[4] * tiles, n + tiles
+          end
+        end
+      end
+      if n > 0 then out[kind] = { r / n, g / n, b / n } end
+    end
+  end
+  learned = out
+  return out
+end
+
+---------------------------------------------------------------------------------------------
+-- the whole-map scan (map start)
+---------------------------------------------------------------------------------------------
+
+local function scanMap()
+  local is565, dataBase = pictureState()
+  if dataBase == 0 then return end
+  local ranges = groundRanges()
+  local sums, tilesOf, used = {}, {}, {}
+  for kind = 1, #KINDS do sums[kind], tilesOf[kind], used[kind] = { 0, 0, 0 }, 0, {} end
+
+  local rangeCount = #ranges
+  local keyOf = {}  -- [frame] = gm * 65536 + picture, or false
+  local colourOf = {} -- [frame] = frameColour result, for this scan
+  for start = 0, TILES - 1, CHUNK do
+    local gfx = core.readBytes(A.gfx + start * 2, CHUNK * 2)
+    local l1 = core.readBytes(A.logic + start * 4, CHUNK * 4)
+    local l2 = core.readBytes(A.logic2 + start, CHUNK)
+    local hh = core.readBytes(A.height + start, CHUNK)
+    for k = 0, CHUNK - 1 do
+      local f = (gfx[2 * k + 1] & 0xFF) | ((gfx[2 * k + 2] & 0xFF) << 8)
+      if f ~= 0 then
+        local key = keyOf[f]
+        if key == nil then
+          key = false
+          for r = 1, rangeCount do
+            local range = ranges[r]
+            if f >= range[1] and f < range[2] then
+              key = range[3] * 65536 + (f - range[1])
+              break
+            end
+          end
+          keyOf[f] = key
+        end
+        if key then
+          local q = 4 * k
+          local kind = classify(l1[q + 1] & 0xFF, l1[q + 2] & 0xFF, l1[q + 3] & 0xFF,
+            l1[q + 4] & 0xFF, l2[k + 1] & 0xFF, hh[k + 1] & 0xFF)
+          if kind then
+            local c = colourOf[f]
+            if c == nil then
+              c = frameColour(f, is565, dataBase)
+              colourOf[f] = c
+            end
+            if c then
+              local s = sums[kind]
+              s[1], s[2], s[3] = s[1] + c[2], s[2] + c[3], s[3] + c[4]
+              tilesOf[kind] = tilesOf[kind] + 1
+              local u = used[kind]
+              u[key] = (u[key] or 0) + 1
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- remember what this map used
+  local any = false
+  for kind, info in ipairs(KINDS) do
+    if tilesOf[kind] > 0 then
+      any = true
+      local u = usage[info.key] or {}
+      local total = 0
+      for key, n in pairs(used[kind]) do
+        u[key] = (u[key] or 0) + n
+      end
+      for _, n in pairs(u) do total = total + n end
+      if total > USAGE_LIMIT then
+        for key, n in pairs(u) do
+          local half = n // 2
+          u[key] = half > 0 and half or nil
+        end
+      end
+      usage[info.key] = u
+    end
+  end
+  if not any then return end
+  learned, previewMap = nil, nil
+  saveUsage()
+
+  local colours = {}
+  local global = learnedColours()
+  local parts = {}
+  for kind, info in ipairs(KINDS) do
+    local n = tilesOf[kind]
+    if S.perMap and n >= MIN_TILES then
+      local s = sums[kind]
+      colours[kind] = { s[1] / n, s[2] / n, s[3] / n }
+    else
+      colours[kind] = global[kind]
+    end
+    local c = colours[kind]
+    if c then
+      parts[#parts + 1] = string.format("%s #%02X%02X%02X (%d)", info.key, clamp(c[1]), clamp(c[2]),
+        clamp(c[3]), n)
+    end
+  end
+  applyTable(colours)
+  log(INFO, NAME .. ": minimap colours - " .. table.concat(parts, ", "))
+end
+
+---------------------------------------------------------------------------------------------
+-- previews
+---------------------------------------------------------------------------------------------
+
+local function buildPreviewMap()
+  local global = learnedColours()
+  local map = {}
+  for kind in ipairs(KINDS) do
+    local c = global[kind]
+    if c then
+      local words = variantWords(kind, c[1], c[2], c[3])
+      for i, v in ipairs(vanilla[kind]) do
+        for _, factor in ipairs(scales) do
+          local old = scale555(v[1], factor)
+          if map[old] == nil then map[old] = scale555(words[i][1], factor) end
+        end
+      end
+    end
+  end
+  previewMap = map
+  return map
+end
+
+local function recolourPalette(state)
+  if not S.previews then return end
+  local _, dataBase = pictureState()
+  if dataBase == 0 then return end
+  local map = previewMap or buildPreviewMap()
+  if next(map) == nil then return end
+  local palette = state + 0x4E244
+  for i = 0, 255 do
+    local at = palette + i * 2
+    local w = core.readSmallInteger(at) & 0xFFFF
+    local new = map[w]
+    if new == nil then
+      -- a saved palette can be a step off; take the nearest table colour within one step
+      local r, g, b = (w >> 10) & 31, (w >> 5) & 31, w & 31
+      local best = 4
+      for old, to in pairs(map) do
+        local dr = math.abs(((old >> 10) & 31) - r)
+        local dg = math.abs(((old >> 5) & 31) - g)
+        local db = math.abs((old & 31) - b)
+        if dr <= 1 and dg <= 1 and db <= 1 and dr + dg + db < best then
+          best, new = dr + dg + db, to
+        end
+      end
+    end
+    if new ~= nil and new ~= w then core.writeSmallInteger(at, new) end
+  end
+end
+
+---------------------------------------------------------------------------------------------
+-- enable
+---------------------------------------------------------------------------------------------
+
+local HOOK_REDRAW = [[
+  cmp dword [esp + 4], 0
+  jne tmc_orig
+  cmp dword [esp + 8], 0x64
+  jne tmc_orig
+  call PAD
+tmc_orig:
+  cmp dword [MAPSIZE], 0xC8
+  jmp RESUME
+]]
+
+local HOOK_PREVIEW = [[
+  call PAD
+  lea esi, [ebx + 0x4E244]
+  ret
+]]
+
+local function readSettings(config)
+  config = config or {}
+  local function flag(name, default)
+    local v = config[name]
+    if v == nil then return default end
+    return v == true or v == "true"
+  end
+  S.perMap = flag("per_map", true)
+  S.previews = flag("previews", true)
+  S.shading = flag("shading", true)
+end
+
+local function remember(address, size)
+  patched[#patched + 1] = { address = address, bytes = core.readBytes(address, size) }
+end
+
+function M:enable(config)
+  readSettings(config)
+
+  -- find everything first; nothing is patched before all of it was found
+  local layers, sea, scaleAt = scan("layers"), scan("sea"), scan("scale")
+  local pixfmt, tilefn, gfx = scan("pixfmt"), scan("tilefn"), scan("gfx")
+  local img, data, first, preview = scan("img"), scan("data"), scan("first"), scan("preview")
+
+  A.logic = u32(layers + 3)
+  A.logic2 = u32(layers + 13)
+  A.height = u32(layers + 28)
+  A.table = u32(sea + 28) - 0x24
+  A.pixfmt = u32(pixfmt + 2)
+  A.gfx = u32(gfx + 4)
+  A.offs = u32(img + 3)
+  A.hdr = u32(img + 0x1C) - 0xC
+  A.sizes = u32(img + 0x26)
+  A.dataptr = u32(data + 9)
+  A.first = u32(first + 2) - 14 * 4
+
+  if u32(scaleAt + 8) ~= A.table then
+    error(NAME .. ": the minimap colour table is not where expected")
+  end
+  if u32(data + 3) + 4 ~= A.offs then
+    error(NAME .. ": the picture offsets are not where expected")
+  end
+
+  -- the twin that calls renderMinimapTileColors
+  -- (the twins sit 0x40 apart, setTileColors... second, in both exes)
+  local pair = scan("pair")
+  if callTarget(pair + 0x1C) ~= tilefn then
+    local other = pair + 0x40
+    if (core.readSmallInteger(other) & 0xFFFF) ~= 0x3D81 or u32(other + 6) ~= 0xC8
+      or u32(other + 2) ~= u32(pair + 2) or callTarget(other + 0x1C) ~= tilefn then
+      error(NAME .. ": could not find the minimap redraw")
+    end
+    pair = other
+  end
+  A.mapsize = u32(pair + 2)
+
+  for i = 0, 7 do scales[i + 1] = core.readInteger(A.table + i * 4) end
+  for kind, info in ipairs(KINDS) do
+    local list = {}
+    for v = 1, info.variants do
+      local at = A.table + info.offset + (v - 1) * 4
+      list[v] = { core.readSmallInteger(at) & 0xFFFF, core.readSmallInteger(at + 2) & 0xFFFF }
+    end
+    vanilla[kind] = list
+  end
+
+  loadUsage()
+
+  -- whole minimap redraw: lua scan, then the game's own code
+  local redrawPad = core.allocateCode({ 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3 })
+  core.detourCode(function(registers)
+    local ok, err = pcall(scanMap)
+    if not ok then log(WARNING, NAME .. ": " .. tostring(err)) end
+    return registers
+  end, redrawPad, 5)
+  local redraw = core.allocateAssembly(HOOK_REDRAW, { PAD = redrawPad, MAPSIZE = A.mapsize,
+    RESUME = pair + 10 })
+  remember(pair, 10)
+  core.writeCode(pair, { 0xE9, core.itob(core.getRelativeAddress(pair, redraw, -5)),
+    0x90, 0x90, 0x90, 0x90, 0x90 })
+
+  -- saved previews: recolour the palette before the game reads it
+  local previewPad = core.allocateCode({ 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3 })
+  core.detourCode(function(registers)
+    local ok, err = pcall(recolourPalette, registers.EBX)
+    if not ok then log(WARNING, NAME .. ": " .. tostring(err)) end
+    return registers
+  end, previewPad, 5)
+  local previewHook = core.allocateAssembly(HOOK_PREVIEW, { PAD = previewPad })
+  remember(preview, 6)
+  core.writeCode(preview, { 0xE8, core.itob(core.getRelativeAddress(preview, previewHook, -5)),
+    0x90 })
+
+  log(INFO, string.format("%s: ready (table 0x%X, colours from each map %s, previews %s, shading %s)",
+    NAME, A.table, tostring(S.perMap), tostring(S.previews), tostring(S.shading)))
+end
+
+function M:disable(config)
+  for _, p in ipairs(patched) do core.writeCode(p.address, p.bytes) end
+  patched = {}
+  if A.table then applyTable({}) end
+end
+
+return M

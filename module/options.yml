@@ -1,0 +1,30 @@
+meta:
+  version: 1.0.0
+options:
+- display: GroupBox
+  category: [True Minimap Colours]
+  header: '{{group}}'
+  text: '{{group_descr}}'
+  hasHeader: true
+  children:
+  - url: true-minimap-colours.per_map
+    name: true-minimap-colours-per-map
+    text: '{{per_map}}'
+    tooltip: '{{per_map_tooltip}}'
+    display: Switch
+    contents:
+      value: true
+  - url: true-minimap-colours.previews
+    name: true-minimap-colours-previews
+    text: '{{previews}}'
+    tooltip: '{{previews_tooltip}}'
+    display: Switch
+    contents:
+      value: true
+  - url: true-minimap-colours.shading
+    name: true-minimap-colours-shading
+    text: '{{shading}}'
+    tooltip: '{{shading_tooltip}}'
+    display: Switch
+    contents:
+      value: true
